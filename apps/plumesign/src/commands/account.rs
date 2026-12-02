@@ -5,6 +5,7 @@ use anyhow::{Ok, Result};
 use clap::{Args, Subcommand};
 use dialoguer::Select;
 
+use plist::{Dictionary, Value};
 use plume_core::{
     auth::Account,
     developer::{DeveloperSession, qh::devices::DeviceType},
@@ -40,8 +41,10 @@ pub enum AccountCommands {
     RegisterDevice(RegisterDeviceArgs),
     /// Delete a device from the account
     DeleteDevice(DeleteDeviceArgs),
-    /// List all app IDs for a team
+    /// List the app IDs of the account
     AppIds(AppIdsArgs),
+    /// Delete an app ID from the account
+    DeleteAppId(DeleteAppIdArgs),
     /// List teams for the authenticated account
     Teams(TeamsArgs),
 }
@@ -138,12 +141,19 @@ pub struct AppIdsArgs {
     /// Email of the account to use
     #[arg(short = 'u', long = "username", value_name = "EMAIL")]
     pub username: Option<String>,
-    /// Team ID to list app IDs for
-    #[arg(short = 't', long = "team", value_name = "TEAM_ID")]
-    pub team_id: Option<String>,
-    /// Print the app IDs and the team they belong to as JSON
+    /// Print the app IDs and the App ID budget as JSON
     #[arg(long = "json")]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteAppIdArgs {
+    /// Email of the account to use
+    #[arg(short = 'u', long = "username", value_name = "EMAIL")]
+    pub username: Option<String>,
+    /// Identifier of the App ID to delete
+    #[arg(long = "app-id-id", value_name = "APP_ID_ID", required = true)]
+    pub app_id_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -164,6 +174,7 @@ pub async fn execute(args: AccountArgs) -> Result<()> {
         AccountCommands::RegisterDevice(register_args) => register_device(register_args).await,
         AccountCommands::DeleteDevice(delete_args) => delete_device(delete_args).await,
         AccountCommands::AppIds(app_id_args) => app_ids(app_id_args).await,
+        AccountCommands::DeleteAppId(delete_args) => delete_app_id(delete_args).await,
         AccountCommands::Teams(teams_args) => list_teams_command(teams_args).await,
     }
 }
@@ -437,52 +448,154 @@ pub async fn teams(session: &DeveloperSession) -> Result<String> {
     Ok(teams[selection].team_id.clone())
 }
 
+// app_ids lists the App IDs of an account. The team is the one saved with the
+// account: atvloadly has a single team per account, and the account's team is
+// what its installations register App IDs in.
 pub async fn app_ids(args: AppIdsArgs) -> Result<()> {
-    let session = get_authenticated_account(args.username).await?;
+    let (team_id, session) = account_session(args.username).await?;
 
-    // The App IDs of a team are only readable with the session of the account
-    // that belongs to it, and the team also says whether it is a free team,
-    // whose App IDs Apple limits. The listing comes from the session
-    // validation, so it costs no extra request.
-    let teams = session.qh_teams().await?;
-    let team = teams
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("No teams found for account."))?;
-
-    let team_id = args
-        .team_id
-        .clone()
-        .unwrap_or_else(|| team.team_id.clone());
-    let app_ids = session.v1_list_app_ids(&team_id, None).await?.data;
+    let response = list_app_ids(&session, &team_id).await?;
 
     if args.json {
-        let app_ids: Vec<serde_json::Value> = app_ids
+        let app_ids: Vec<serde_json::Value> = response
+            .app_ids
             .iter()
             .map(|app_id| {
                 serde_json::json!({
-                    "id": app_id.id,
-                    "identifier": app_id.attributes.identifier,
-                    "name": app_id.attributes.name,
-                    "bundle_type": app_id.attributes.bundle_type,
-                    "wildcard": app_id.attributes.wildcard,
+                    "id": string(app_id, "appIdId"),
+                    "identifier": string(app_id, "identifier"),
+                    "name": string(app_id, "name"),
+                    "platform": string(app_id, "appIdPlatform"),
+                    "wildcard": boolean(app_id, "isWildCard"),
+                    "expiration_date": date(app_id, "expirationDate"),
                 })
             })
             .collect();
         let output = serde_json::json!({
-            "team": {
-                "id": team.team_id,
-                "name": team.name,
-                "type": team._type,
-                "is_free": team.is_free(),
-            },
+            "team_id": team_id,
+            "max_quantity": integer(&response.root, "maxQuantity"),
+            "available_quantity": integer(&response.root, "availableQuantity"),
             "app_ids": app_ids,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
-        log::info!("{:#?}", app_ids);
+        log::info!("{:#?}", response.app_ids);
     }
 
     Ok(())
+}
+
+// delete_app_id removes one App ID from the team of the account.
+pub async fn delete_app_id(args: DeleteAppIdArgs) -> Result<()> {
+    let (team_id, session) = account_session(args.username).await?;
+
+    let mut body = Dictionary::new();
+    body.insert("teamId".to_string(), Value::String(team_id));
+    body.insert("appIdId".to_string(), Value::String(args.app_id_id.clone()));
+
+    session
+        .qh_send_request(
+            &format!(
+                "https://developerservices2.apple.com/services/QH65B2/ios/deleteAppId.action?clientId=XABBG36SBA"
+            ),
+            Some(body),
+        )
+        .await?;
+
+    log::info!("Deleted App ID {}.", args.app_id_id);
+    Ok(())
+}
+
+// appIDs is the App ID listing of a team.
+struct AppIDs {
+    root: Dictionary,
+    app_ids: Vec<Dictionary>,
+}
+
+// list_app_ids reads the App IDs of a team, together with the App ID budget of
+// the account. The V1 listing reports neither the budget nor the expiration of
+// an App ID, so the QH listing is used.
+async fn list_app_ids(session: &DeveloperSession, team_id: &str) -> Result<AppIDs> {
+    let mut body = Dictionary::new();
+    body.insert("teamId".to_string(), Value::String(team_id.to_string()));
+
+    let root = session
+        .qh_send_request(
+            "https://developerservices2.apple.com/services/QH65B2/ios/listAppIds.action?clientId=XABBG36SBA",
+            Some(body),
+        )
+        .await?;
+
+    let app_ids = root
+        .get("appIds")
+        .and_then(|value| value.as_array())
+        .map(|app_ids| {
+            app_ids
+                .iter()
+                .filter_map(|value| value.as_dictionary().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AppIDs { root, app_ids })
+}
+
+// account_session returns the team saved with the account and the session of
+// the account. A team is saved when the account is added; the listing is only
+// asked for when one is missing.
+async fn account_session(username: Option<String>) -> Result<(String, DeveloperSession)> {
+    let settings = AccountStore::load(&Some(get_settings_path())).await?;
+    let account = match &username {
+        Some(email) => settings.get_account(email).cloned(),
+        None => settings.selected_account().cloned(),
+    }
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "Account '{}' not found. Use 'plumesign account list' to see available accounts.",
+            username.unwrap_or_default()
+        )
+    })?;
+
+    let session = get_authenticated_account(Some(account.email().clone())).await?;
+
+    let team_id = if !account.team_id().is_empty() {
+        account.team_id().clone()
+    } else {
+        teams(&session).await?
+    };
+
+    Ok((team_id, session))
+}
+
+// string reads a string field of a plist dictionary.
+fn string(dictionary: &Dictionary, key: &str) -> Option<String> {
+    dictionary
+        .get(key)
+        .and_then(|value| value.as_string())
+        .map(str::to_string)
+}
+
+// boolean reads a boolean field of a plist dictionary.
+fn boolean(dictionary: &Dictionary, key: &str) -> bool {
+    dictionary
+        .get(key)
+        .and_then(|value| value.as_boolean())
+        .unwrap_or(false)
+}
+
+// integer reads an integer field of a plist dictionary.
+fn integer(dictionary: &Dictionary, key: &str) -> Option<i64> {
+    dictionary
+        .get(key)
+        .and_then(|value| value.as_signed_integer())
+}
+
+// date reads a date field of a plist dictionary as an ISO 8601 timestamp.
+fn date(dictionary: &Dictionary, key: &str) -> Option<String> {
+    dictionary
+        .get(key)
+        .and_then(|value| value.as_date())
+        .map(|date| date.to_xml_format())
 }
 
 async fn list_teams_command(args: TeamsArgs) -> Result<()> {

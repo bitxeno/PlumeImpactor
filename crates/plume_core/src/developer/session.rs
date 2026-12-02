@@ -25,9 +25,6 @@ pub struct DeveloperSession {
     client: Client,
     adsid: String,          // from grandslam's SPD "adsid"
     xcode_gs_token: String, // requested from spd initially // com.apple.gs.xcode.auth
-    // teams holds the teams listed while the session was validated, so a
-    // caller that needs them does not ask Apple a second time.
-    pub(crate) teams: Arc<tokio::sync::OnceCell<Vec<crate::developer::qh::teams::Team>>>,
 }
 
 fn identity_candidates(stored: Option<&AccountIdentity>) -> Vec<Option<&str>> {
@@ -97,7 +94,6 @@ impl DeveloperSession {
             client: account.client.clone(),
             adsid: adsid.into(),
             xcode_gs_token,
-            teams: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -143,16 +139,12 @@ impl DeveloperSession {
                 client: crate::client()?,
                 adsid: adsid.clone(),
                 xcode_gs_token: xcode_gs_token.clone(),
-                teams: Arc::new(tokio::sync::OnceCell::new()),
             };
 
             // we test the session by listing teams
             // if this fails, the session is invalid (obviously)
             match session.qh_list_teams().await {
-                Ok(response) => {
-                    // Keep the teams the validation already fetched: a caller
-                    // that needs them would otherwise list them again.
-                    let _ = session.teams.set(response.teams);
+                Ok(_) => {
                     if let (Some(path), Some(client_info)) = (&store_path, effective_client_info) {
                         client_identity::record(
                             path,
