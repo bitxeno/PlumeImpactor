@@ -135,9 +135,15 @@ pub struct DeleteDeviceArgs {
 
 #[derive(Debug, Args)]
 pub struct AppIdsArgs {
+    /// Email of the account to use
+    #[arg(short = 'u', long = "username", value_name = "EMAIL")]
+    pub username: Option<String>,
     /// Team ID to list app IDs for
     #[arg(short = 't', long = "team", value_name = "TEAM_ID")]
     pub team_id: Option<String>,
+    /// Print the app IDs and the team they belong to as JSON
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -432,17 +438,58 @@ pub async fn teams(session: &DeveloperSession) -> Result<String> {
 }
 
 pub async fn app_ids(args: AppIdsArgs) -> Result<()> {
-    let session = get_authenticated_account(None).await?;
+    let session = get_authenticated_account(args.username).await?;
 
-    let team_id = if args.team_id.is_none() {
-        teams(&session).await?
-    } else {
-        args.team_id.unwrap()
+    let teams = session.qh_list_teams().await?.teams;
+    if teams.is_empty() {
+        return Err(anyhow::anyhow!("No teams found for account."));
+    }
+
+    // The App IDs of a team are only readable with the session of the account
+    // that belongs to it, and the listed team also says whether it is a free
+    // team, whose App IDs Apple limits.
+    let team = match args.team_id.as_deref() {
+        Some(team_id) => teams
+            .iter()
+            .find(|team| team.team_id == team_id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Team '{}' is not a team of this account. Use 'plumesign account teams' to list them.",
+                    team_id
+                )
+            })?,
+        None => &teams[0],
     };
 
-    let p = session.v1_list_app_ids(&team_id, None).await?.data;
+    let team_id = team.team_id.clone();
+    let app_ids = session.v1_list_app_ids(&team_id, None).await?.data;
 
-    log::info!("{:#?}", p);
+    if args.json {
+        let app_ids: Vec<serde_json::Value> = app_ids
+            .iter()
+            .map(|app_id| {
+                serde_json::json!({
+                    "id": app_id.id,
+                    "identifier": app_id.attributes.identifier,
+                    "name": app_id.attributes.name,
+                    "bundle_type": app_id.attributes.bundle_type,
+                    "wildcard": app_id.attributes.wildcard,
+                })
+            })
+            .collect();
+        let output = serde_json::json!({
+            "team": {
+                "id": team.team_id,
+                "name": team.name,
+                "type": team._type,
+                "is_free": team.is_free(),
+            },
+            "app_ids": app_ids,
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        log::info!("{:#?}", app_ids);
+    }
 
     Ok(())
 }
