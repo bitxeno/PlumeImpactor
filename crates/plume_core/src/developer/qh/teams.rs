@@ -15,6 +15,17 @@ impl DeveloperSession {
 
         Ok(response_data)
     }
+
+    /// Returns the teams of the account, reusing the listing of the session
+    /// validation instead of asking Apple again.
+    pub async fn qh_teams(&self) -> Result<Vec<Team>, Error> {
+        if let Some(teams) = self.teams.get() {
+            return Ok(teams.clone());
+        }
+
+        let teams = self.qh_list_teams().await?.teams;
+        Ok(self.teams.get_or_init(|| async { teams }).await.clone())
+    }
 }
 
 #[allow(dead_code)]

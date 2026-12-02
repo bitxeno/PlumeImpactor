@@ -440,28 +440,19 @@ pub async fn teams(session: &DeveloperSession) -> Result<String> {
 pub async fn app_ids(args: AppIdsArgs) -> Result<()> {
     let session = get_authenticated_account(args.username).await?;
 
-    let teams = session.qh_list_teams().await?.teams;
-    if teams.is_empty() {
-        return Err(anyhow::anyhow!("No teams found for account."));
-    }
-
     // The App IDs of a team are only readable with the session of the account
-    // that belongs to it, and the listed team also says whether it is a free
-    // team, whose App IDs Apple limits.
-    let team = match args.team_id.as_deref() {
-        Some(team_id) => teams
-            .iter()
-            .find(|team| team.team_id == team_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Team '{}' is not a team of this account. Use 'plumesign account teams' to list them.",
-                    team_id
-                )
-            })?,
-        None => &teams[0],
-    };
+    // that belongs to it, and the team also says whether it is a free team,
+    // whose App IDs Apple limits. The listing comes from the session
+    // validation, so it costs no extra request.
+    let teams = session.qh_teams().await?;
+    let team = teams
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("No teams found for account."))?;
 
-    let team_id = team.team_id.clone();
+    let team_id = args
+        .team_id
+        .clone()
+        .unwrap_or_else(|| team.team_id.clone());
     let app_ids = session.v1_list_app_ids(&team_id, None).await?.data;
 
     if args.json {
