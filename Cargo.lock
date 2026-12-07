@@ -223,7 +223,6 @@ checksum = "a23eb6b1614318a8071c9b2521f36b424b2c83db5eb3a0fead4a6c0809af6e61"
 [[package]]
 name = "apple-bundles"
 version = "0.21.0"
-source = "git+https://github.com/bitxeno/apple-platform-rs?branch=macho#c61b5a80d603d7cc4bd54b3f35c782476ccd7d07"
 dependencies = [
  "anyhow",
  "plist",
@@ -234,7 +233,6 @@ dependencies = [
 [[package]]
 name = "apple-codesign"
 version = "0.29.0"
-source = "git+https://github.com/bitxeno/apple-platform-rs?branch=macho#c61b5a80d603d7cc4bd54b3f35c782476ccd7d07"
 dependencies = [
  "anyhow",
  "apple-bundles",
@@ -312,7 +310,6 @@ dependencies = [
 [[package]]
 name = "apple-flat-package"
 version = "0.20.0"
-source = "git+https://github.com/bitxeno/apple-platform-rs?branch=macho#c61b5a80d603d7cc4bd54b3f35c782476ccd7d07"
 dependencies = [
  "apple-xar",
  "cpio-archive",
@@ -326,7 +323,6 @@ dependencies = [
 [[package]]
 name = "apple-xar"
 version = "0.20.0"
-source = "git+https://github.com/bitxeno/apple-platform-rs?branch=macho#c61b5a80d603d7cc4bd54b3f35c782476ccd7d07"
 dependencies = [
  "base64 0.22.1",
  "bcder",
@@ -1573,7 +1569,6 @@ dependencies = [
 [[package]]
 name = "cpio-archive"
 version = "0.10.0"
-source = "git+https://github.com/bitxeno/apple-platform-rs?branch=macho#c61b5a80d603d7cc4bd54b3f35c782476ccd7d07"
 dependencies = [
  "chrono",
  "is_executable",
