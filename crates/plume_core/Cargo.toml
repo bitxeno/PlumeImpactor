@@ -45,7 +45,8 @@ rcgen = "0.12"
 sha1 = "0.10"             # p12
 p12-keystore = "0.2"      # p12 crate only supports legacy PKCS#12
 # Forks
-apple-codesign = { git = "https://github.com/bitxeno/apple-platform-rs", branch = "macho", package = "apple-codesign", default-features = false }
+# Locally maintained copy of bitxeno/apple-platform-rs (see 3rdparty/apple-platform-rs).
+apple-codesign = { path = "../../3rdparty/apple-platform-rs/apple-codesign", default-features = false }
 omnisette = { path = "../../3rdparty/omnisette", features = [
     "remote-anisette-v3",
 ] }

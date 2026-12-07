@@ -1,0 +1,17 @@
+# Locally maintained copy of bitxeno/apple-platform-rs (branch `macho`).
+#
+# This is its own workspace so it can be depended on by path from the main
+# workspace (like 3rdparty/omnisette) while keeping the unused `rcodesign` CLI
+# and its heavy/optional dependencies out of the normal build. Local changes
+# (e.g. the in-place code-signature growth in apple-codesign/src/macho_signing.rs)
+# are maintained here directly instead of via a [patch] overlay.
+[workspace]
+resolver = "2"
+members = [
+    "apple-codesign",
+    "apple-bundles",
+    "apple-flat-package",
+    "apple-xar",
+    "app-store-connect",
+    "cpio-archive",
+]

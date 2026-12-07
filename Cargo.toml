@@ -10,6 +10,9 @@ members = [
     "crates/plume_store",
     "crates/plume_utils",
 ]
+# 3rdparty/apple-platform-rs is maintained locally as its own nested workspace
+# (a copy of bitxeno/apple-platform-rs) and consumed as a path dependency.
+exclude = ["3rdparty/apple-platform-rs"]
 
 [workspace.package]
 edition = "2024"
@@ -62,9 +65,3 @@ goblin = "0.9"
 
 [patch.crates-io]
 polyval = { git = "https://github.com/bitxeno/universal-hashes", branch = "polyval-patch" }
-
-# POC: locally patched apple-codesign that reuses/grows the existing code
-# signature in place instead of rebuilding the whole Mach-O (see
-# 3rdparty/apple-platform-rs/apple-codesign/src/macho_signing.rs).
-[patch."https://github.com/bitxeno/apple-platform-rs"]
-apple-codesign = { path = "3rdparty/apple-platform-rs/apple-codesign" }
