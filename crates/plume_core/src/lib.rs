@@ -58,6 +58,11 @@ pub enum Error {
     Bad2faCode,
     #[error("Failed to parse")]
     Parse, // TODO: better parsing errors
+    #[error(
+        "Not enough free space in the Mach-O load commands to add a dylib: need {needed} bytes \
+         but only {available} bytes are available before the first section"
+    )]
+    LoadCommandNoRoom { needed: usize, available: usize },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Plist error: {0}")]
