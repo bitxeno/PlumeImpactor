@@ -7,9 +7,13 @@ use idevice::RsdService;
 use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::handle::AdapterHandle;
 use plist::Value;
 use plume_core::{CertificateIdentity, MobileProvision, developer::qh::devices::DeviceType};
-use plume_utils::{Bundle, Package, PlistInfoTrait, Signer, SignerMode, SignerOptions};
+use plume_utils::{
+    Bundle, BundleType, Device, Package, PlistInfoTrait, Signer, SignerMode, SignerOptions,
+};
 use std::fs;
 use std::{net::IpAddr, str::FromStr};
 
@@ -163,7 +167,6 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         device_type => device_type,
     };
 
-    use plume_utils::Device;
     let device = if args.register_and_install {
         Some(Device {
             name: value
@@ -185,6 +188,30 @@ pub async fn execute(args: SignArgs) -> Result<()> {
     } else {
         None
     };
+
+    // A refresh only renews the provisioning profiles of the installed app:
+    // signing is skipped, so the payload is never needed. Read the bundle
+    // identifiers straight from the package instead of copying and extracting
+    // the whole IPA for the signer.
+    if args.refresh
+        && args.apple_id
+        && args.register_and_install
+        && args.pem_files.is_none()
+        && args.provisioning_files.is_none()
+        && args.revoke_certificate.is_none()
+        && args.output.is_none()
+        && !args.package.is_dir()
+    {
+        if let Some(ref dev) = device {
+            match refresh_profiles_only(&args, dev, &mut handle, &mut handshake, device_type).await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => log::warn!(
+                    "Profile-only refresh failed, falling back to the full refresh flow: {error:#}"
+                ),
+            }
+        }
+    }
 
     let mut options = SignerOptions {
         custom_identifier: args.bundle_identifier,
@@ -346,6 +373,114 @@ pub async fn execute(args: SignArgs) -> Result<()> {
     if let Some(output_provision_path) = args.output_provision {
         if let Some(first_provision) = signer.provisioning_files.first() {
             tokio::fs::write(&output_provision_path, &first_provision.data).await?;
+        } else {
+            log::warn!("No provisioning profile available to export");
+        }
+    }
+
+    Ok(())
+}
+
+/// Renews the provisioning profiles of an installed app without copying or
+/// extracting its package.
+///
+/// A refresh skips signing, so the package only has to provide the bundle
+/// identifiers of the app and of its extensions: their profiles are downloaded
+/// and installed, and the app on the device keeps its signature.
+async fn refresh_profiles_only(
+    args: &SignArgs,
+    device: &Device,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    device_type: DeviceType,
+) -> Result<()> {
+    let session = get_authenticated_account(args.username.clone()).await?;
+    let team_id = teams(&session).await?;
+    let bundles = Package::read_bundle_infos(&args.package)?;
+
+    let main = bundles
+        .first()
+        .filter(|bundle| bundle.is_main_app)
+        .ok_or_else(|| anyhow::anyhow!("No main app bundle found in package"))?;
+    let bundle_device_type = main.platform.as_deref().map(DeviceType::from_string);
+
+    // The identifiers `modify_bundle` would write into the extracted bundle:
+    // the main identifier is sanitized and gets the team appended, and every
+    // embedded bundle gets the same substring replacement.
+    let clean_identifier: String = main
+        .identifier
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    let main_identifier = match args.bundle_identifier.as_deref() {
+        Some(custom) => custom.to_string(),
+        None => format!("{clean_identifier}.{team_id}"),
+    };
+
+    let mut identifiers = Vec::new();
+    for bundle in &bundles {
+        // `--remove-extensions` drops the app extensions before signing, so
+        // they have no App ID to renew.
+        if args.remove_extensions && bundle.bundle_type == BundleType::AppExtension {
+            continue;
+        }
+        let identifier = if bundle.is_main_app {
+            main_identifier.clone()
+        } else {
+            bundle
+                .identifier
+                .replace(&main.identifier, &main_identifier)
+        };
+        if !identifiers.contains(&identifier) {
+            identifiers.push(identifier);
+        }
+    }
+
+    log::info!("Registering device: {} ({})", device.name, device.udid);
+    session
+        .qh_ensure_device(&team_id, &device.name, &device.udid, Some(device_type))
+        .await?;
+
+    // One App ID listing covers every bundle. A missing App ID means the app
+    // was never installed under this identifier; registering one also enables
+    // its capabilities, which needs the extracted executable, so leave that
+    // to the full flow.
+    let existing = session.qh_list_app_ids(&team_id).await?;
+    let mut profiles = Vec::new();
+    for identifier in &identifiers {
+        let Some(app_id) = existing
+            .app_ids
+            .iter()
+            .find(|app_id| app_id.identifier == *identifier)
+        else {
+            return Err(anyhow::anyhow!(
+                "App ID {identifier} is not registered on team {team_id}"
+            ));
+        };
+        let profile = session
+            .qh_get_profile(&team_id, &app_id.app_id_id, bundle_device_type.clone())
+            .await?;
+        profiles.push(MobileProvision::load_with_bytes(
+            profile
+                .provisioning_profile
+                .encoded_profile
+                .as_ref()
+                .to_vec(),
+        )?);
+    }
+
+    log::info!("Skip signing while in refresh mode");
+    log::info!("Installing to device: {}", device.name);
+    for profile in &profiles {
+        device
+            .install_profile_rsd(handle, handshake, profile)
+            .await?;
+    }
+    log::info!("Installation complete!");
+
+    if let Some(output_provision_path) = args.output_provision.as_deref() {
+        if let Some(first_provision) = profiles.first() {
+            tokio::fs::write(output_provision_path, &first_provision.data).await?;
         } else {
             log::warn!("No provisioning profile available to export");
         }

@@ -1,4 +1,4 @@
-use super::{Bundle, PlistInfoTrait};
+use super::{Bundle, BundleType, PlistInfoTrait};
 use crate::{Error, SignerApp, SignerOptions, cgbi};
 use plist::Dictionary;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,18 @@ use zip::write::FileOptions;
 /// option. The margin below the 4 GiB limit covers deflate's worst-case
 /// expansion for incompressible data.
 const ZIP64_FILE_THRESHOLD: u64 = zip::ZIP64_BYTES_THR - (1 << 20);
+
+/// A bundle of a package, read from its Info.plist entry without extracting
+/// the payload.
+#[derive(Debug, Clone)]
+pub struct PackageBundle {
+    pub bundle_type: BundleType,
+    pub identifier: String,
+    pub platform: Option<String>,
+    /// Whether this is the package's main app (`Payload/MyApp.app`) rather
+    /// than a bundle embedded in it.
+    pub is_main_app: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Package {
@@ -60,6 +72,79 @@ impl Package {
 
     pub fn package_file(&self) -> &PathBuf {
         &self.package_file
+    }
+
+    /// Lists the app and app extension bundles of a package by reading only
+    /// their Info.plist entries. A refresh needs their identifiers but not the
+    /// payload, and copying and extracting a multi-gigabyte IPA just to learn
+    /// them dominates the refresh.
+    pub fn read_bundle_infos(package_file: &Path) -> Result<Vec<PackageBundle>, Error> {
+        let file = fs::File::open(package_file)?;
+        let mut archive = ZipArchive::new(file)?;
+        let mut bundles = Vec::new();
+
+        // Pick the candidates from the central directory first: opening every
+        // entry of a large package to look at its name would seek once per
+        // file.
+        let candidates: Vec<String> = archive
+            .file_names()
+            .filter(|name| name.starts_with("Payload/") && name.ends_with("/Info.plist"))
+            .map(str::to_string)
+            .collect();
+
+        for name in candidates {
+            let Ok(mut entry) = archive.by_name(&name) else {
+                continue;
+            };
+            let Some(directory) = name
+                .strip_prefix("Payload/")
+                .and_then(|path| path.strip_suffix("/Info.plist"))
+            else {
+                continue;
+            };
+            let bundle_type = match directory.rsplit_once('.').map(|(_, extension)| extension) {
+                Some("app") => BundleType::App,
+                Some("appex") => BundleType::AppExtension,
+                _ => continue,
+            };
+            if is_inside_nested_app(directory) {
+                // A nested app (a watch app) is collected itself, but the
+                // signer never descends into it, so neither do we.
+                continue;
+            }
+
+            let mut data = Vec::new();
+            if entry.read_to_end(&mut data).is_err() {
+                continue;
+            }
+            let Ok(plist) = plist::from_bytes::<Dictionary>(&data) else {
+                continue;
+            };
+            let Some(identifier) = plist
+                .get("CFBundleIdentifier")
+                .and_then(|value| value.as_string())
+            else {
+                continue;
+            };
+
+            bundles.push(PackageBundle {
+                bundle_type,
+                identifier: identifier.to_string(),
+                is_main_app: directory.matches('/').count() == 0,
+                platform: plist
+                    .get("DTPlatformName")
+                    .and_then(|value| value.as_string())
+                    .map(str::to_string),
+            });
+        }
+
+        // The main app first, so callers can take it as `bundles[0]`.
+        bundles.sort_by_key(|bundle| !bundle.is_main_app);
+        if !bundles.first().is_some_and(|bundle| bundle.is_main_app) {
+            return Err(Error::PackageInfoPlistMissing);
+        }
+
+        Ok(bundles)
     }
 
     fn get_info_plist_from_archive(
@@ -405,5 +490,112 @@ impl Package {
 
         let new_settings = SignerOptions::new_for_app(app);
         *settings = new_settings;
+    }
+}
+
+/// Whether a bundle below `Payload/` sits inside an `.app` other than the main
+/// app, which the signer does not descend into. `MyApp.app` itself is not
+/// nested; `MyApp.app/Watch/MyWatch.app` is.
+fn is_inside_nested_app(directory: &str) -> bool {
+    let parts: Vec<&str> = directory.split('/').collect();
+    // `parts[0]` is the main app itself, which the signer does descend into.
+    parts
+        .iter()
+        .skip(1)
+        .take(parts.len().saturating_sub(2))
+        .any(|part| part.ends_with(".app"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn info_plist(identifier: &str, platform: &str) -> Vec<u8> {
+        let mut plist = plist::Dictionary::new();
+        plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(identifier.into()),
+        );
+        plist.insert(
+            "DTPlatformName".into(),
+            plist::Value::String(platform.into()),
+        );
+        let mut data = Vec::new();
+        plist::to_writer_xml(&mut data, &plist::Value::Dictionary(plist)).unwrap();
+        data
+    }
+
+    fn write_package(path: &Path, entries: &[(&str, Vec<u8>)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = FileOptions::<()>::default();
+        for (name, data) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn read_bundle_infos_reads_app_and_extensions_without_extracting() {
+        let dir = std::env::temp_dir().join(format!("plume_package_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let package = dir.join("app.ipa");
+        write_package(
+            &package,
+            &[
+                (
+                    "Payload/MyApp.app/Info.plist",
+                    info_plist("com.example.app", "iphoneos"),
+                ),
+                (
+                    "Payload/MyApp.app/PlugIns/Widget.appex/Info.plist",
+                    info_plist("com.example.app.widget", "iphoneos"),
+                ),
+                (
+                    "Payload/MyApp.app/Watch/MyWatch.app/Info.plist",
+                    info_plist("com.example.app.watchkitapp", "watchos"),
+                ),
+                (
+                    "Payload/MyApp.app/Watch/MyWatch.app/PlugIns/Widget.appex/Info.plist",
+                    info_plist("com.example.app.watchkitapp.widget", "watchos"),
+                ),
+            ],
+        );
+
+        let bundles = Package::read_bundle_infos(&package).unwrap();
+
+        // The signer never descends into a nested app, so its extensions are
+        // not part of the signature.
+        let identifiers: Vec<&str> = bundles
+            .iter()
+            .map(|bundle| bundle.identifier.as_str())
+            .collect();
+        assert_eq!(
+            identifiers,
+            [
+                "com.example.app",
+                "com.example.app.widget",
+                "com.example.app.watchkitapp"
+            ]
+        );
+        assert!(bundles[0].is_main_app);
+        assert_eq!(bundles[0].platform.as_deref(), Some("iphoneos"));
+        assert_eq!(bundles[1].bundle_type, BundleType::AppExtension);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_bundle_infos_requires_a_main_app() {
+        let dir = std::env::temp_dir().join(format!("plume_package_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let package = dir.join("app.ipa");
+        write_package(&package, &[("Payload/README.txt", b"nothing".to_vec())]);
+
+        assert!(Package::read_bundle_infos(&package).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
