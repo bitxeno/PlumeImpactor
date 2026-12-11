@@ -149,6 +149,21 @@ impl Device {
         Ok(())
     }
 
+    /// Reads the provisioning profiles installed on the device.
+    pub async fn installed_profiles_rsd(
+        &self,
+        provider: &mut impl RsdProvider,
+        handshake: &mut rsd::RsdHandshake,
+    ) -> Result<Vec<MobileProvision>, Error> {
+        let mut mc = MisagentClient::connect_rsd(provider, handshake).await?;
+        let profiles = mc.copy_all().await?;
+
+        Ok(profiles
+            .into_iter()
+            .filter_map(|data| MobileProvision::load_with_bytes(data).ok())
+            .collect())
+    }
+
     pub async fn pair(&self) -> Result<(), Error> {
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));

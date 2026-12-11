@@ -18,6 +18,7 @@ const ZIP64_FILE_THRESHOLD: u64 = zip::ZIP64_BYTES_THR - (1 << 20);
 pub struct PackageBundle {
     pub bundle_type: BundleType,
     pub identifier: String,
+    pub name: String,
     pub platform: Option<String>,
     /// Whether this is the package's main app (`Payload/MyApp.app`) rather
     /// than a bundle embedded in it.
@@ -130,6 +131,12 @@ impl Package {
             bundles.push(PackageBundle {
                 bundle_type,
                 identifier: identifier.to_string(),
+                name: plist
+                    .get("CFBundleName")
+                    .or_else(|| plist.get("CFBundleDisplayName"))
+                    .and_then(|value| value.as_string())
+                    .unwrap_or(identifier)
+                    .to_string(),
                 is_main_app: directory.matches('/').count() == 0,
                 platform: plist
                     .get("DTPlatformName")
@@ -518,6 +525,10 @@ mod tests {
             plist::Value::String(identifier.into()),
         );
         plist.insert(
+            "CFBundleName".into(),
+            plist::Value::String(identifier.rsplit('.').next().unwrap().into()),
+        );
+        plist.insert(
             "DTPlatformName".into(),
             plist::Value::String(platform.into()),
         );
@@ -582,6 +593,7 @@ mod tests {
         );
         assert!(bundles[0].is_main_app);
         assert_eq!(bundles[0].platform.as_deref(), Some("iphoneos"));
+        assert_eq!(bundles[0].name, "app");
         assert_eq!(bundles[1].bundle_type, BundleType::AppExtension);
 
         std::fs::remove_dir_all(&dir).ok();

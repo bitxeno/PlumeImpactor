@@ -10,7 +10,10 @@ use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocke
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use plist::Value;
-use plume_core::{CertificateIdentity, MobileProvision, developer::qh::devices::DeviceType};
+use plume_core::{
+    CertificateIdentity, MobileProvision, developer::DeveloperSession,
+    developer::qh::devices::DeviceType,
+};
 use plume_utils::{
     Bundle, BundleType, Device, Package, PlistInfoTrait, Signer, SignerMode, SignerOptions,
 };
@@ -386,7 +389,9 @@ pub async fn execute(args: SignArgs) -> Result<()> {
 ///
 /// A refresh skips signing, so the package only has to provide the bundle
 /// identifiers of the app and of its extensions: their profiles are downloaded
-/// and installed, and the app on the device keeps its signature.
+/// and installed, and the app on the device keeps its signature. An App ID
+/// that has expired is registered again from the profile still installed on
+/// the device, so a refresh never needs the extracted payload.
 async fn refresh_profiles_only(
     args: &SignArgs,
     device: &Device,
@@ -419,8 +424,8 @@ async fn refresh_profiles_only(
 
     let mut identifiers = Vec::new();
     for bundle in &bundles {
-        // `--remove-extensions` drops the app extensions before signing, so
-        // they have no App ID to renew.
+        // `--remove-extensions` installs the app without its extensions, so
+        // the device has no extension profiles to renew.
         if args.remove_extensions && bundle.bundle_type == BundleType::AppExtension {
             continue;
         }
@@ -431,8 +436,11 @@ async fn refresh_profiles_only(
                 .identifier
                 .replace(&main.identifier, &main_identifier)
         };
-        if !identifiers.contains(&identifier) {
-            identifiers.push(identifier);
+        if !identifiers
+            .iter()
+            .any(|(existing, _)| *existing == identifier)
+        {
+            identifiers.push((identifier, bundle.name.clone()));
         }
     }
 
@@ -441,24 +449,36 @@ async fn refresh_profiles_only(
         .qh_ensure_device(&team_id, &device.name, &device.udid, Some(device_type))
         .await?;
 
-    // One App ID listing covers every bundle. A missing App ID means the app
-    // was never installed under this identifier; registering one also enables
-    // its capabilities, which needs the extracted executable, so leave that
-    // to the full flow.
-    let existing = session.qh_list_app_ids(&team_id).await?;
+    // One App ID listing covers every bundle. A missing App ID is registered
+    // again from the entitlements of the profile still installed on the
+    // device: the profile holds exactly the capabilities and app groups the
+    // running app was signed with, so they can be restored without the
+    // package's executable.
+    let app_ids = session.qh_list_app_ids(&team_id).await?.app_ids;
+    let mut installed_profiles = None;
     let mut profiles = Vec::new();
-    for identifier in &identifiers {
-        let Some(app_id) = existing
-            .app_ids
+    for (identifier, name) in &identifiers {
+        let app_id_id = match app_ids
             .iter()
             .find(|app_id| app_id.identifier == *identifier)
-        else {
-            return Err(anyhow::anyhow!(
-                "App ID {identifier} is not registered on team {team_id}"
-            ));
+        {
+            Some(app_id) => app_id.app_id_id.clone(),
+            None => {
+                register_app_id(
+                    &session,
+                    &team_id,
+                    identifier,
+                    name,
+                    device,
+                    handle,
+                    handshake,
+                    &mut installed_profiles,
+                )
+                .await?
+            }
         };
         let profile = session
-            .qh_get_profile(&team_id, &app_id.app_id_id, bundle_device_type.clone())
+            .qh_get_profile(&team_id, &app_id_id, bundle_device_type.clone())
             .await?;
         profiles.push(MobileProvision::load_with_bytes(
             profile
@@ -487,6 +507,79 @@ async fn refresh_profiles_only(
     }
 
     Ok(())
+}
+
+/// Registers an App ID that is missing on the team again and restores the
+/// capabilities and app groups recorded in the profile the app was installed
+/// with, so the renewed profile still matches the app on the device.
+async fn register_app_id(
+    session: &DeveloperSession,
+    team_id: &String,
+    identifier: &String,
+    name: &String,
+    device: &Device,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    installed_profiles: &mut Option<Vec<MobileProvision>>,
+) -> Result<String> {
+    log::info!("App ID {identifier} is not registered, registering it again");
+    if installed_profiles.is_none() {
+        *installed_profiles = Some(device.installed_profiles_rsd(handle, handshake).await?);
+    }
+    // The profile lends its entitlements to the new App ID, so it has to come
+    // from this team. Several profiles can exist for one identifier; the
+    // newest one carries the entitlements of the installed build.
+    let installed = installed_profiles
+        .as_ref()
+        .and_then(|profiles| {
+            profiles
+                .iter()
+                .filter(|profile| profile.bundle_id().as_ref() == Some(identifier))
+                .filter(|profile| {
+                    profile
+                        .entitlements()
+                        .get("application-identifier")
+                        .and_then(|value| value.as_string())
+                        .and_then(|value| value.split_once('.'))
+                        .is_some_and(|(profile_team_id, _)| profile_team_id == team_id)
+                })
+                .max_by_key(|profile| std::time::SystemTime::from(*profile.expiration_date()))
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "App ID {identifier} is not registered on team {team_id} and no installed profile from this team matches it"
+            )
+        })?;
+
+    let response = session.qh_add_app_id(team_id, name, identifier).await?;
+    let app_id_id = response.app_id.app_id_id.clone();
+    let entitlements = installed.entitlements().clone();
+    session
+        .v1_request_capabilities_for_entitlements(team_id, identifier, &entitlements)
+        .await?;
+
+    if let Some(app_groups) = entitlements
+        .get("com.apple.security.application-groups")
+        .and_then(|value| value.as_array())
+    {
+        let mut app_group_ids = Vec::new();
+        for group in app_groups.iter().filter_map(|value| value.as_string()) {
+            if !group.starts_with("group.") {
+                continue;
+            }
+            let group_id = session
+                .qh_ensure_app_group(team_id, &group.to_string(), &group.to_string())
+                .await?;
+            app_group_ids.push(group_id.application_group);
+        }
+        if !app_group_ids.is_empty() {
+            session
+                .qh_assign_app_group(team_id, &app_id_id, &app_group_ids)
+                .await?;
+        }
+    }
+
+    Ok(app_id_id)
 }
 
 fn archive_bundle_with_progress(bundle_dir: &PathBuf) -> Result<PathBuf> {
