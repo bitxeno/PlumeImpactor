@@ -164,6 +164,47 @@ impl Device {
             .collect())
     }
 
+    /// Removes the provisioning profiles of an app and of every extension
+    /// bundled under it, so iOS can no longer open the app even though the app
+    /// and its data stay on the device. This is how a free-Apple-ID slot is
+    /// freed (the account only allows three signed apps at a time).
+    ///
+    /// `app_ids` hold installed bundle identifiers: a profile is removed when
+    /// its bundle id equals an app id or sits below one (`{app_id}.{ext}`).
+    /// Anything in `protect` is never removed. Returns the bundle ids whose
+    /// profiles were removed.
+    pub async fn remove_profiles_for_apps_rsd(
+        &self,
+        provider: &mut impl RsdProvider,
+        handshake: &mut rsd::RsdHandshake,
+        app_ids: &[String],
+        protect: &std::collections::HashSet<String>,
+    ) -> Result<Vec<String>, Error> {
+        let mut mc = MisagentClient::connect_rsd(provider, handshake).await?;
+        let profiles: Vec<MobileProvision> = mc
+            .copy_all()
+            .await?
+            .into_iter()
+            .filter_map(|data| MobileProvision::load_with_bytes(data).ok())
+            .collect();
+
+        let mut removed = Vec::new();
+        for profile in profiles {
+            let Some(bundle_id) = profile.bundle_id() else {
+                continue;
+            };
+            if protect.contains(&bundle_id) || !bundle_is_under_app(&bundle_id, app_ids) {
+                continue;
+            }
+            if let Some(uuid) = profile.uuid() {
+                mc.remove(uuid).await?;
+                removed.push(bundle_id);
+            }
+        }
+
+        Ok(removed)
+    }
+
     pub async fn pair(&self) -> Result<(), Error> {
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
@@ -443,6 +484,14 @@ fn get_app_name_from_info(info: &Value) -> Option<String> {
         .map(|value| value.to_string())
 }
 
+/// Whether `bundle_id` is one of `app_ids` or an extension bundled under one
+/// (`{app_id}.{ext}`). The dot boundary keeps `com.x` from matching `com.xy`.
+fn bundle_is_under_app(bundle_id: &str, app_ids: &[String]) -> bool {
+    app_ids
+        .iter()
+        .any(|app_id| bundle_id == app_id || bundle_id.starts_with(&format!("{app_id}.")))
+}
+
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -540,4 +589,47 @@ pub async fn install_app_mac(app_path: &PathBuf) -> Result<(), Error> {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub async fn install_app_mac(_app_path: &PathBuf) -> Result<(), Error> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apps(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn exact_app_id_matches() {
+        assert!(bundle_is_under_app("com.x.app.TEAM", &apps(&["com.x.app.TEAM"])));
+    }
+
+    #[test]
+    fn extension_under_app_matches() {
+        assert!(bundle_is_under_app(
+            "com.x.app.TEAM.widget",
+            &apps(&["com.x.app.TEAM"])
+        ));
+        assert!(bundle_is_under_app(
+            "com.x.app.TEAM.widget.extra",
+            &apps(&["com.x.app.TEAM"])
+        ));
+    }
+
+    #[test]
+    fn dot_boundary_is_required() {
+        // "com.x.ap" must not match "com.x.app.TEAM".
+        assert!(!bundle_is_under_app("com.x.app.TEAM", &apps(&["com.x.ap"])));
+        assert!(!bundle_is_under_app("com.x.app2", &apps(&["com.x.app"])));
+    }
+
+    #[test]
+    fn unrelated_app_does_not_match() {
+        assert!(!bundle_is_under_app("com.other.app", &apps(&["com.x.app.TEAM"])));
+    }
+
+    #[test]
+    fn empty_app_ids_match_nothing() {
+        assert!(!bundle_is_under_app("com.x.app", &[]));
+    }
 }

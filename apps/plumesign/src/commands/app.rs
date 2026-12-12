@@ -1,13 +1,26 @@
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    path::PathBuf,
+    str::FromStr,
+};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use idevice::RsdService;
 use idevice::dvt::message::AuxValue;
+use idevice::installation_proxy::InstallationProxyClient;
+use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::handle::AdapterHandle;
 use plist::{Dictionary, Value};
+use plume_core::{CertificateIdentity, developer::qh::devices::DeviceType};
+use plume_utils::{Bundle, Device, Package, PlistInfoTrait, Signer, SignerMode, SignerOptions};
+use serde_json::json;
 
+use crate::commands::account::{get_authenticated_account, teams};
 use crate::get_data_path;
 
 #[derive(Debug, Args)]
@@ -22,6 +35,12 @@ pub enum AppCommands {
     /// Enable JIT for an app over an RSD tunnel
     #[command(name = "enable-jit", alias = "enable_jit")]
     EnableJit(EnableJitArgs),
+    /// Show whether an installed app is deactivated (no provisioning profile)
+    State(AppStateArgs),
+    /// Remove an app's provisioning profiles to free a signing slot (app and data stay)
+    Deactivate(AppDeactivateArgs),
+    /// Sign an app again and install its profiles, re-activating a deactivated app
+    Activate(AppActivateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -61,9 +80,107 @@ pub struct EnableJitArgs {
     pub bundle_identifier: String,
 }
 
+/// The RSD endpoint of a device: an IP/port plus the pairing file that proves
+/// the pairing. Shared by the app-state commands, which only speak RSD.
+#[derive(Debug, Args)]
+pub struct RsdTarget {
+    /// Device IP address
+    #[arg(short = 'i', long = "ip", value_name = "IP")]
+    pub ip: String,
+
+    /// Device pairing service port
+    #[arg(short = 'p', long = "port", value_name = "PORT")]
+    pub port: u16,
+
+    /// Device UDID (resolves the pairing file from the default pairing_files directory)
+    #[arg(long, value_name = "UDID")]
+    pub udid: Option<String>,
+
+    /// Path to the pairing file
+    #[arg(
+        short = 'f',
+        long = "file",
+        visible_alias = "pairing-file",
+        value_name = "PAIRING_FILE"
+    )]
+    pub pairing_file: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(about = "Show whether an installed app is deactivated (no provisioning profile)")]
+pub struct AppStateArgs {
+    #[command(flatten)]
+    pub target: RsdTarget,
+
+    /// Bundle identifier of the app to inspect
+    #[arg(
+        short = 'b',
+        long = "bundle-identifier",
+        visible_aliases = ["bundle-id", "bundleIdentifier"],
+        value_name = "BUNDLE_ID"
+    )]
+    pub bundle_identifier: String,
+
+    /// Print the state as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(about = "Remove an app's provisioning profiles to free a signing slot (app and data stay)")]
+pub struct AppDeactivateArgs {
+    #[command(flatten)]
+    pub target: RsdTarget,
+
+    /// Bundle identifier of the app to deactivate
+    #[arg(
+        short = 'b',
+        long = "bundle-identifier",
+        visible_aliases = ["bundle-id", "bundleIdentifier"],
+        value_name = "BUNDLE_ID"
+    )]
+    pub bundle_identifier: String,
+
+    /// Extra bundle identifiers whose profiles must never be removed
+    #[arg(long = "protect", value_name = "BUNDLE_ID")]
+    pub protect: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(about = "Sign an app again and install its profiles, re-activating a deactivated app")]
+pub struct AppActivateArgs {
+    #[command(flatten)]
+    pub target: RsdTarget,
+
+    /// Bundle identifier of the app to activate
+    #[arg(
+        short = 'b',
+        long = "bundle-identifier",
+        visible_aliases = ["bundle-id", "bundleIdentifier"],
+        value_name = "BUNDLE_ID"
+    )]
+    pub bundle_identifier: String,
+
+    /// The app bundle or package used to sign it again (.app or .ipa)
+    #[arg(long, value_name = "PACKAGE")]
+    pub package: PathBuf,
+
+    /// Account email to use (defaults to the selected account)
+    #[arg(short = 'u', long = "username", value_name = "EMAIL")]
+    pub username: Option<String>,
+
+    /// Serial number of a certificate the user approved revoking when the
+    /// account is at its certificate limit (same semantics as `sign`).
+    #[arg(long = "revoke-certificate", value_name = "SERIAL")]
+    pub revoke_certificate: Option<String>,
+}
+
 pub async fn execute(args: AppArgs) -> Result<()> {
     match args.command {
         AppCommands::EnableJit(jit_args) => enable_jit(jit_args).await,
+        AppCommands::State(state_args) => show_state(state_args).await,
+        AppCommands::Deactivate(deactivate_args) => deactivate(deactivate_args).await,
+        AppCommands::Activate(activate_args) => activate(activate_args).await,
     }
 }
 
@@ -245,6 +362,377 @@ async fn enable_jit(args: EnableJitArgs) -> Result<()> {
 
     log::info!("SUCCESS: JIT enabled for {bundle_identifier} (PID {pid})");
     Ok(())
+}
+
+// MARK: - Deactivate / activate (RSD)
+
+/// Opens an RSD tunnel to the device and returns the TCP handle plus the
+/// handshake. Every app-state command runs over this.
+async fn open_rsd_tunnel(
+    target: &RsdTarget,
+) -> Result<(AdapterHandle, RsdHandshake, String)> {
+    let pairing_file = if let Some(pairing_file) = target.pairing_file.as_deref() {
+        PathBuf::from(pairing_file)
+    } else if let Some(udid) = target.udid.as_deref() {
+        get_data_path()
+            .join("pairing_files")
+            .join(format!("{}.plist", udid))
+    } else {
+        return Err(anyhow::anyhow!(
+            "pairing file is required: provide --udid or --file"
+        ));
+    };
+
+    if !pairing_file.is_file() {
+        return Err(anyhow::anyhow!(
+            "pairing file not found: {}",
+            pairing_file.display()
+        ));
+    }
+
+    let ip = IpAddr::from_str(&target.ip)
+        .map_err(|e| anyhow::anyhow!("invalid IP '{}': {}", target.ip, e))?;
+    let host_name = hostname::get()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "plumesign".to_string());
+
+    let mut pairing_file = RpPairingFile::read_from_file(&pairing_file)
+        .await
+        .map_err(|e| anyhow::anyhow!("invalid pairing file: {e}"))?;
+
+    let conn = tokio::net::TcpStream::connect((ip, target.port)).await?;
+    let conn = RpPairingSocket::new(conn);
+    let mut rpc = RemotePairingClient::new(conn, &host_name, &mut pairing_file);
+
+    let (handle, handshake) = rpc.start_tunnel(&target.ip).await?;
+    Ok((handle, handshake, host_name))
+}
+
+/// Reads the device identity from lockdown over an established RSD tunnel.
+async fn device_identity(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+) -> Result<(String, String, DeviceType)> {
+    let mut lockdown = LockdownClient::connect_rsd(handle, handshake).await?;
+    let value = lockdown.get_value(None, None).await?;
+    let dict = value.as_dictionary();
+
+    let name = dict
+        .and_then(|d| d.get("DeviceName"))
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+        .to_string();
+    let udid = dict
+        .and_then(|d| d.get("UniqueDeviceID"))
+        .and_then(|v| v.as_string())
+        .map(str::to_string)
+        .or_else(|| {
+            handshake
+                .properties
+                .get("UniqueDeviceID")
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let device_class = dict
+        .and_then(|d| d.get("DeviceClass"))
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+        .to_string();
+    let device_type = match DeviceType::from_string(&device_class) {
+        DeviceType::Any => {
+            let product_type = dict
+                .and_then(|d| d.get("ProductType"))
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            if product_type.starts_with("AppleTV") {
+                DeviceType::Tvos
+            } else {
+                DeviceType::Any
+            }
+        }
+        device_type => device_type,
+    };
+
+    Ok((name, udid, device_type))
+}
+
+/// Lists installed user apps and resolves `requested` to the installed bundle
+/// identifier (signing appends `.{team_id}`, so a plain id has to be matched by
+/// prefix).
+async fn resolve_installed_apps(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    requested: &str,
+) -> Result<(HashMap<String, Value>, String)> {
+    let mut ip = InstallationProxyClient::connect_rsd(handle, handshake).await?;
+    let apps = ip.get_apps(Some("User"), None).await?;
+    let resolved = match_installed_bundle_id(requested, &apps)?;
+    Ok((apps, resolved))
+}
+
+async fn installed_profiles(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+) -> Result<Vec<plume_core::MobileProvision>> {
+    let device = Device {
+        name: String::new(),
+        udid: String::new(),
+        device_id: 0,
+        usbmuxd_device: None,
+        is_mac: false,
+    };
+    device.installed_profiles_rsd(handle, handshake).await.map_err(Into::into)
+}
+
+/// Whether a bundle id is the app itself or an extension bundled under it.
+fn profile_is_under(bundle_id: &str, app_id: &str) -> bool {
+    bundle_id == app_id || bundle_id.starts_with(&format!("{app_id}."))
+}
+
+async fn show_state(args: AppStateArgs) -> Result<()> {
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+
+    // Resolve softly: an app that is not installed reports installed=false
+    // instead of failing the query.
+    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let apps = ip.get_apps(Some("User"), None).await?;
+    let resolved = if apps.contains_key(&args.bundle_identifier) {
+        Some(args.bundle_identifier.clone())
+    } else {
+        let prefix = format!("{}.", args.bundle_identifier);
+        apps.keys().find(|id| id.starts_with(&prefix)).cloned()
+    };
+    let installed = resolved.is_some();
+    let resolved = resolved.unwrap_or_else(|| args.bundle_identifier.clone());
+
+    let profiles = installed_profiles(&mut handle, &mut handshake).await?;
+    let under: Vec<&plume_core::MobileProvision> = profiles
+        .iter()
+        .filter(|p| {
+            p.bundle_id()
+                .is_some_and(|bundle_id| profile_is_under(&bundle_id, &resolved))
+        })
+        .collect();
+
+    // The app is deactivated when it is installed but its own bundle has no
+    // provisioning profile left. Extensions do not decide the state.
+    let has_main_profile = under
+        .iter()
+        .any(|p| p.bundle_id().as_deref() == Some(resolved.as_str()));
+    let deactivated = installed && !has_main_profile;
+
+    if args.json {
+        let profiles_json: Vec<Value> = under
+            .iter()
+            .map(|p| {
+                let mut dict = Dictionary::new();
+                dict.insert(
+                    "bundleId".to_string(),
+                    Value::String(p.bundle_id().unwrap_or_default()),
+                );
+                if let Some(uuid) = p.uuid() {
+                    dict.insert("uuid".to_string(), Value::String(uuid.to_string()));
+                }
+                dict.insert(
+                    "expires".to_string(),
+                    Value::String(p.expiration_date().to_xml_format()),
+                );
+                Value::Dictionary(dict)
+            })
+            .collect();
+
+        let output = json!({
+            "requestedBundleId": args.bundle_identifier,
+            "bundleId": resolved,
+            "installed": installed,
+            "deactivated": deactivated,
+            "profiles": profiles_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        log::info!(
+            "App {resolved}: installed={installed}, deactivated={deactivated}, profiles={}",
+            under.len()
+        );
+        for profile in &under {
+            log::info!(
+                "  - {} (uuid {}, expires {})",
+                profile.bundle_id().unwrap_or_default(),
+                profile.uuid().unwrap_or("<none>"),
+                profile.expiration_date().to_xml_format()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn deactivate(args: AppDeactivateArgs) -> Result<()> {
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+    let (_apps, resolved) = resolve_installed_apps(&mut handle, &mut handshake, &args.bundle_identifier).await?;
+    let (_name, udid, _device_type) = device_identity(&mut handle, &mut handshake).await?;
+
+    // Anything the caller asked to protect is never removed.
+    let protect: HashSet<String> = args.protect.into_iter().collect();
+
+    log::info!("Deactivating {resolved}: removing its provisioning profiles from device {udid}");
+    let removed = remove_profiles_for_apps(&mut handle, &mut handshake, &resolved, &protect).await?;
+
+    if removed.is_empty() {
+        log::warn!("No provisioning profiles found for {resolved}; it was already deactivated");
+    } else {
+        log::info!(
+            "Removed {} provisioning profile(s): {}",
+            removed.len(),
+            removed.join(", ")
+        );
+    }
+    log::info!(
+        "Deactivated {resolved}: the app and its data stay on the device but it won't open until it is activated again"
+    );
+    Ok(())
+}
+
+async fn activate(args: AppActivateArgs) -> Result<()> {
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+
+    // Installed apps, for the reinstall decision. Read softly so an app that is
+    // no longer on the device still activates (by reinstalling it).
+    let apps = {
+        let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
+        ip.get_apps(Some("User"), None).await?
+    };
+    let (device_name, device_udid, device_type) = device_identity(&mut handle, &mut handshake).await?;
+    let device = Device {
+        name: device_name.clone(),
+        udid: device_udid.clone(),
+        device_id: 0,
+        usbmuxd_device: None,
+        is_mac: false,
+    };
+
+    // Sign the package: copy an .ipa out, or use an .app in place.
+    let pkg = if args.package.is_dir() {
+        None
+    } else {
+        Some(Package::new(args.package.clone())?)
+    };
+    let bundle = match &pkg {
+        Some(pkg) => pkg.get_package_bundle()?,
+        None => Bundle::new(args.package.clone())?,
+    };
+    let device_type = bundle
+        .get_platform_name()
+        .map(|p| DeviceType::from_string(&p))
+        .unwrap_or(device_type);
+
+    let session = get_authenticated_account(args.username.clone()).await?;
+    let team_id = teams(&session).await?;
+
+    // The bundle identifier the app installs under once signing appends the
+    // team id: the same sanitizing modify_bundle applies.
+    let original = bundle
+        .get_bundle_identifier()
+        .unwrap_or_else(|| args.bundle_identifier.clone());
+    let clean: String = original
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    let signed_id = format!("{clean}.{team_id}");
+    let installed = apps.contains_key(&signed_id)
+        || apps.contains_key(&args.bundle_identifier)
+        || apps
+            .keys()
+            .any(|id| id.starts_with(&format!("{}.", args.bundle_identifier)));
+
+    // Activation only reinstalls provisioning profiles. Two cases would need a
+    // full re-sign and reinstall, which this command does not do, so it stops
+    // with a hint instead of surprising the caller.
+    if !installed {
+        return Err(anyhow::anyhow!(
+            "{signed_id} is not installed on the device, so it can't be activated by reinstalling its profiles"
+        ));
+    }
+
+    // Reuse the sign flow's certificate handling: this reuses a matching
+    // certificate or requests a new one, and rebuilds App IDs + profiles in
+    // register_bundle below.
+    let mut on_certificate_reset =
+        crate::commands::certificate_reset_callback(args.revoke_certificate);
+    let identity = CertificateIdentity::new_with_session(
+        &session,
+        get_data_path(),
+        None,
+        &team_id,
+        false,
+        Some(&mut on_certificate_reset),
+    )
+    .await?;
+    if identity.new {
+        return Err(anyhow::anyhow!(
+            "no matching certificate was found, so activating {signed_id} would need a full re-sign and reinstall"
+        ));
+    }
+
+    let mut signer = Signer::new(
+        Some(identity),
+        SignerOptions {
+            mode: SignerMode::Pem,
+            ..Default::default()
+        },
+    );
+    signer
+        .modify_bundle(&bundle, &Some(team_id.clone()))
+        .await?;
+
+    log::info!("Registering device: {device_name} ({device_udid})");
+    session
+        .qh_ensure_device(&team_id, &device_name, &device_udid, Some(device_type))
+        .await?;
+
+    // Rebuild App IDs and renew the profiles, then install just those profiles
+    // back onto the device. The app on the device keeps its signature.
+    signer
+        .register_bundle(&bundle, &session, &team_id, true)
+        .await?;
+
+    log::info!("Installing renewed profiles for {signed_id} (app not reinstalled)");
+    for profile in &signer.provisioning_files {
+        device
+            .install_profile_rsd(&mut handle, &mut handshake, profile)
+            .await?;
+    }
+
+    if let Some(pkg) = pkg {
+        pkg.remove_package_stage();
+    }
+
+    log::info!("SUCCESS: {signed_id} activated");
+    Ok(())
+}
+
+/// Removes the provisioning profiles of `resolved` and every extension bundled
+/// under it. Kept a thin wrapper so `deactivate` stays readable.
+async fn remove_profiles_for_apps(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    resolved: &str,
+    protect: &HashSet<String>,
+) -> Result<Vec<String>> {
+    let device = Device {
+        name: String::new(),
+        udid: String::new(),
+        device_id: 0,
+        usbmuxd_device: None,
+        is_mac: false,
+    };
+    device
+        .remove_profiles_for_apps_rsd(handle, handshake, &[resolved.to_string()], protect)
+        .await
+        .map_err(Into::into)
 }
 
 async fn resolve_bundle_identifier(
