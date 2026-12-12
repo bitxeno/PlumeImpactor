@@ -16,8 +16,8 @@ use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocke
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use plist::{Dictionary, Value};
-use plume_core::{CertificateIdentity, developer::qh::devices::DeviceType};
-use plume_utils::{Bundle, Device, Package, PlistInfoTrait, Signer, SignerMode, SignerOptions};
+use plume_core::developer::qh::devices::DeviceType;
+use plume_utils::{Device, Package};
 use serde_json::json;
 
 use crate::commands::account::{get_authenticated_account, teams};
@@ -39,7 +39,7 @@ pub enum AppCommands {
     State(AppStateArgs),
     /// Remove an app's provisioning profiles to free a signing slot (app and data stay)
     Deactivate(AppDeactivateArgs),
-    /// Sign an app again and install its profiles, re-activating a deactivated app
+    /// Renew an installed app's profiles to re-activate it (no reinstall)
     Activate(AppActivateArgs),
 }
 
@@ -147,7 +147,7 @@ pub struct AppDeactivateArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Sign an app again and install its profiles, re-activating a deactivated app")]
+#[command(about = "Renew an installed app's profiles to re-activate it (no reinstall)")]
 pub struct AppActivateArgs {
     #[command(flatten)]
     pub target: RsdTarget,
@@ -168,11 +168,6 @@ pub struct AppActivateArgs {
     /// Account email to use (defaults to the selected account)
     #[arg(short = 'u', long = "username", value_name = "EMAIL")]
     pub username: Option<String>,
-
-    /// Serial number of a certificate the user approved revoking when the
-    /// account is at its certificate limit (same semantics as `sign`).
-    #[arg(long = "revoke-certificate", value_name = "SERIAL")]
-    pub revoke_certificate: Option<String>,
 }
 
 pub async fn execute(args: AppArgs) -> Result<()> {
@@ -599,118 +594,74 @@ async fn deactivate(args: AppDeactivateArgs) -> Result<()> {
 async fn activate(args: AppActivateArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
 
-    // Installed apps, for the reinstall decision. Read softly so an app that is
-    // no longer on the device still activates (by reinstalling it).
+    // Activation renews the app's provisioning profiles; it never reinstalls.
+    // That needs the app to be on the device, so read the installed apps first
+    // and stop early when it is not.
     let apps = {
         let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
         ip.get_apps(Some("User"), None).await?
     };
     let (device_name, device_udid, device_type) = device_identity(&mut handle, &mut handshake).await?;
     let device = Device {
-        name: device_name.clone(),
-        udid: device_udid.clone(),
+        name: device_name,
+        udid: device_udid,
         device_id: 0,
         usbmuxd_device: None,
         is_mac: false,
     };
 
-    // Sign the package: copy an .ipa out, or use an .app in place.
-    let pkg = if args.package.is_dir() {
-        None
-    } else {
-        Some(Package::new(args.package.clone())?)
-    };
-    let bundle = match &pkg {
-        Some(pkg) => pkg.get_package_bundle()?,
-        None => Bundle::new(args.package.clone())?,
-    };
-    let device_type = bundle
-        .get_platform_name()
-        .map(|p| DeviceType::from_string(&p))
-        .unwrap_or(device_type);
-
     let session = get_authenticated_account(args.username.clone()).await?;
     let team_id = teams(&session).await?;
 
-    // The bundle identifier the app installs under once signing appends the
-    // team id: the same sanitizing modify_bundle applies.
-    let original = bundle
-        .get_bundle_identifier()
-        .unwrap_or_else(|| args.bundle_identifier.clone());
-    let clean: String = original
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-        .collect();
-    let signed_id = format!("{clean}.{team_id}");
-    let installed = apps.contains_key(&signed_id)
-        || apps.contains_key(&args.bundle_identifier)
-        || apps
-            .keys()
-            .any(|id| id.starts_with(&format!("{}.", args.bundle_identifier)));
-
-    // Activation only reinstalls provisioning profiles. Two cases would need a
-    // full re-sign and reinstall, which this command does not do, so it stops
-    // with a hint instead of surprising the caller.
-    if !installed {
+    // Resolve the identifier the app is installed under. Signing appends the
+    // team id to the sanitized bundle identifier, so prefer an exact or
+    // prefix match for --bundle-id and otherwise derive it from the package's
+    // Info.plist (read straight from the zip, without extracting it).
+    let resolved = if apps.contains_key(&args.bundle_identifier) {
+        args.bundle_identifier.clone()
+    } else if let Some(id) = apps
+        .keys()
+        .filter(|id| id.starts_with(&format!("{}.", args.bundle_identifier)))
+        .min()
+        .cloned()
+    {
+        id
+    } else {
+        let infos = Package::read_bundle_infos(&args.package)?;
+        let main = infos
+            .first()
+            .filter(|bundle| bundle.is_main_app)
+            .ok_or_else(|| anyhow::anyhow!("No main app bundle found in package"))?;
+        let clean: String = main
+            .identifier
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        format!("{clean}.{team_id}")
+    };
+    if !apps.contains_key(&resolved) {
         return Err(anyhow::anyhow!(
-            "{signed_id} is not installed on the device, so it can't be activated by reinstalling its profiles"
+            "{resolved} is not installed on the device, so it can't be activated by reinstalling its profiles"
         ));
     }
 
-    // Reuse the sign flow's certificate handling: this reuses a matching
-    // certificate or requests a new one, and rebuilds App IDs + profiles in
-    // register_bundle below.
-    let mut on_certificate_reset =
-        crate::commands::certificate_reset_callback(args.revoke_certificate);
-    let identity = CertificateIdentity::new_with_session(
+    // Renew the profiles straight from the package's Info.plist entries and the
+    // profiles already on the device: no extraction, no reading the executable,
+    // no certificate work. The app on the device keeps its signature.
+    crate::commands::sign_rsd::renew_profiles(
         &session,
-        get_data_path(),
-        None,
         &team_id,
+        &args.package,
+        Some(resolved.as_str()),
         false,
-        Some(&mut on_certificate_reset),
+        &device,
+        &mut handle,
+        &mut handshake,
+        device_type,
     )
     .await?;
-    if identity.new {
-        return Err(anyhow::anyhow!(
-            "no matching certificate was found, so activating {signed_id} would need a full re-sign and reinstall"
-        ));
-    }
 
-    let mut signer = Signer::new(
-        Some(identity),
-        SignerOptions {
-            mode: SignerMode::Pem,
-            ..Default::default()
-        },
-    );
-    signer
-        .modify_bundle(&bundle, &Some(team_id.clone()))
-        .await?;
-
-    log::info!("Registering device: {device_name} ({device_udid})");
-    session
-        .qh_ensure_device(&team_id, &device_name, &device_udid, Some(device_type))
-        .await?;
-
-    // Rebuild App IDs and renew the profiles, then install just those profiles
-    // back onto the device. The app on the device keeps its signature.
-    signer
-        .register_bundle(&bundle, &session, &team_id, true)
-        .await?;
-
-    log::info!("Installing renewed profiles for {signed_id} (app not reinstalled)");
-    for profile in &signer.provisioning_files {
-        device
-            .install_profile_rsd(&mut handle, &mut handshake, profile)
-            .await?;
-    }
-
-    if let Some(pkg) = pkg {
-        pkg.remove_package_stage();
-    }
-
-    log::info!("SUCCESS: {signed_id} activated");
+    log::info!("SUCCESS: {resolved} activated");
     Ok(())
 }
 

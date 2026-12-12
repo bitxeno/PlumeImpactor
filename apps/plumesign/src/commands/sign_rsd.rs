@@ -386,12 +386,6 @@ pub async fn execute(args: SignArgs) -> Result<()> {
 
 /// Renews the provisioning profiles of an installed app without copying or
 /// extracting its package.
-///
-/// A refresh skips signing, so the package only has to provide the bundle
-/// identifiers of the app and of its extensions: their profiles are downloaded
-/// and installed, and the app on the device keeps its signature. An App ID
-/// that has expired is registered again from the profile still installed on
-/// the device, so a refresh never needs the extracted payload.
 async fn refresh_profiles_only(
     args: &SignArgs,
     device: &Device,
@@ -401,7 +395,57 @@ async fn refresh_profiles_only(
 ) -> Result<()> {
     let session = get_authenticated_account(args.username.clone()).await?;
     let team_id = teams(&session).await?;
-    let bundles = Package::read_bundle_infos(&args.package)?;
+
+    log::info!("Skip signing while in refresh mode");
+    let profiles = renew_profiles(
+        &session,
+        &team_id,
+        &args.package,
+        args.bundle_identifier.as_deref(),
+        args.remove_extensions,
+        device,
+        handle,
+        handshake,
+        device_type,
+    )
+    .await?;
+    log::info!("Installation complete!");
+
+    if let Some(output_provision_path) = args.output_provision.as_deref() {
+        if let Some(first_provision) = profiles.first() {
+            tokio::fs::write(output_provision_path, &first_provision.data).await?;
+        } else {
+            log::warn!("No provisioning profile available to export");
+        }
+    }
+
+    Ok(())
+}
+
+/// Renews the provisioning profiles of an installed app and of its extensions
+/// without copying, extracting or reading the package's payload.
+///
+/// The bundle identifiers come from the package's `Info.plist` entries alone
+/// (`read_bundle_infos`). An App ID that is missing on the team is registered
+/// again from the entitlements of the profile still installed on the device,
+/// so no executable has to be read: the profile holds exactly the capabilities
+/// and app groups the running app was signed with. The renewed profiles are
+/// installed onto the device and returned.
+///
+/// This is shared by `sign --refresh` and by `app activate`, which are the same
+/// operation: hand an installed app fresh profiles while its signature stays.
+pub(crate) async fn renew_profiles(
+    session: &DeveloperSession,
+    team_id: &String,
+    package: &Path,
+    custom_identifier: Option<&str>,
+    remove_extensions: bool,
+    device: &Device,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    device_type: DeviceType,
+) -> Result<Vec<MobileProvision>> {
+    let bundles = Package::read_bundle_infos(package)?;
 
     let main = bundles
         .first()
@@ -417,7 +461,7 @@ async fn refresh_profiles_only(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
-    let main_identifier = match args.bundle_identifier.as_deref() {
+    let main_identifier = match custom_identifier {
         Some(custom) => custom.to_string(),
         None => format!("{clean_identifier}.{team_id}"),
     };
@@ -426,7 +470,7 @@ async fn refresh_profiles_only(
     for bundle in &bundles {
         // `--remove-extensions` installs the app without its extensions, so
         // the device has no extension profiles to renew.
-        if args.remove_extensions && bundle.bundle_type == BundleType::AppExtension {
+        if remove_extensions && bundle.bundle_type == BundleType::AppExtension {
             continue;
         }
         let identifier = if bundle.is_main_app {
@@ -446,7 +490,7 @@ async fn refresh_profiles_only(
 
     log::info!("Registering device: {} ({})", device.name, device.udid);
     session
-        .qh_ensure_device(&team_id, &device.name, &device.udid, Some(device_type))
+        .qh_ensure_device(team_id, &device.name, &device.udid, Some(device_type))
         .await?;
 
     // One App ID listing covers every bundle. A missing App ID is registered
@@ -454,7 +498,7 @@ async fn refresh_profiles_only(
     // device: the profile holds exactly the capabilities and app groups the
     // running app was signed with, so they can be restored without the
     // package's executable.
-    let app_ids = session.qh_list_app_ids(&team_id).await?.app_ids;
+    let app_ids = session.qh_list_app_ids(team_id).await?.app_ids;
     let mut installed_profiles = None;
     let mut profiles = Vec::new();
     for (identifier, name) in &identifiers {
@@ -465,8 +509,8 @@ async fn refresh_profiles_only(
             Some(app_id) => app_id.app_id_id.clone(),
             None => {
                 register_app_id(
-                    &session,
-                    &team_id,
+                    session,
+                    team_id,
                     identifier,
                     name,
                     device,
@@ -478,7 +522,7 @@ async fn refresh_profiles_only(
             }
         };
         let profile = session
-            .qh_get_profile(&team_id, &app_id_id, bundle_device_type.clone())
+            .qh_get_profile(team_id, &app_id_id, bundle_device_type.clone())
             .await?;
         profiles.push(MobileProvision::load_with_bytes(
             profile
@@ -489,24 +533,14 @@ async fn refresh_profiles_only(
         )?);
     }
 
-    log::info!("Skip signing while in refresh mode");
     log::info!("Installing to device: {}", device.name);
     for profile in &profiles {
         device
             .install_profile_rsd(handle, handshake, profile)
             .await?;
     }
-    log::info!("Installation complete!");
 
-    if let Some(output_provision_path) = args.output_provision.as_deref() {
-        if let Some(first_provision) = profiles.first() {
-            tokio::fs::write(output_provision_path, &first_provision.data).await?;
-        } else {
-            log::warn!("No provisioning profile available to export");
-        }
-    }
-
-    Ok(())
+    Ok(profiles)
 }
 
 /// Registers an App ID that is missing on the team again and restores the
