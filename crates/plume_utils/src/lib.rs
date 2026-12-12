@@ -71,6 +71,54 @@ pub trait PlistInfoTrait {
     fn get_platform_name(&self) -> Option<String>;
 }
 
+/// Reads the platform name from a `CFBundleSupportedPlatforms` value, used when
+/// `DTPlatformName` is missing from an Info.plist. Xcode records the platform
+/// there with names like `AppleTVOS` or `iPhoneSimulator`; this maps them to
+/// the `DTPlatformName` spelling the developer API expects (`appletvos`,
+/// `iphoneos`, ...).
+pub(crate) fn platform_name_from_supported_platforms(value: &plist::Value) -> Option<String> {
+    let candidates: Vec<&str> = match value {
+        plist::Value::Array(entries) => entries
+            .iter()
+            .filter_map(|entry| entry.as_string())
+            .collect(),
+        other => other.as_string().into_iter().collect(),
+    };
+    candidates
+        .into_iter()
+        .find_map(supported_platform_to_dt_platform_name)
+        .map(str::to_string)
+}
+
+/// Maps one `CFBundleSupportedPlatforms` entry to its `DTPlatformName`.
+fn supported_platform_to_dt_platform_name(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    // Check the simulator first, so `iPhoneSimulator` is not read as `iPhoneOS`.
+    if lower.contains("simulator") {
+        if lower.contains("appletv") || lower.contains("tvos") {
+            Some("appletvsimulator")
+        } else if lower.contains("watch") {
+            Some("watchsimulator")
+        } else if lower.contains("vision") || lower.contains("xr") {
+            Some("xrsimulator")
+        } else if lower.contains("iphone") || lower.contains("ipad") {
+            Some("iphonesimulator")
+        } else {
+            None
+        }
+    } else if lower.contains("appletv") || lower.contains("tvos") {
+        Some("appletvos")
+    } else if lower.contains("watch") {
+        Some("watchos")
+    } else if lower.contains("vision") || lower.contains("xr") {
+        Some("visionos")
+    } else if lower.contains("iphone") || lower.contains("ipad") {
+        Some("iphoneos")
+    } else {
+        None
+    }
+}
+
 pub async fn copy_dir_recursively(src: &Path, dst: &Path) -> Result<(), Error> {
     use tokio::fs;
 
@@ -97,4 +145,44 @@ pub async fn copy_dir_recursively(src: &Path, dst: &Path) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod platform_name_tests {
+    use super::platform_name_from_supported_platforms;
+    use plist::Value;
+
+    fn supported(entries: &[&str]) -> Value {
+        Value::Array(entries.iter().map(|s| Value::String((*s).into())).collect())
+    }
+
+    #[test]
+    fn maps_cf_bundle_supported_platforms_to_dt_platform_names() {
+        let cases = [
+            (vec!["AppleTVOS"], Some("appletvos")),
+            (vec!["iPhoneOS"], Some("iphoneos")),
+            (vec!["iPhoneSimulator"], Some("iphonesimulator")),
+            (vec!["AppleTVSimulator"], Some("appletvsimulator")),
+            (vec!["WatchOS"], Some("watchos")),
+            (vec!["XROS"], Some("visionos")),
+            // The first entry the platform can be derived from wins.
+            (vec!["Unknown", "AppleTVOS"], Some("appletvos")),
+            (vec!["SomethingElse"], None),
+        ];
+        for (entries, expected) in cases {
+            assert_eq!(
+                platform_name_from_supported_platforms(&supported(&entries)).as_deref(),
+                expected,
+                "entries: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_bare_string_value() {
+        assert_eq!(
+            platform_name_from_supported_platforms(&Value::String("AppleTVOS".into())).as_deref(),
+            Some("appletvos")
+        );
+    }
 }

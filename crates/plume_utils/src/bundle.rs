@@ -211,6 +211,16 @@ macro_rules! get_plist_string {
     }};
 }
 
+macro_rules! get_plist_value {
+    ($self:ident, $key:expr) => {{
+        let plist = Value::from_file(&$self.info_plist_path).ok()?;
+        plist
+            .as_dictionary()
+            .and_then(|dict| dict.get($key))
+            .cloned()
+    }};
+}
+
 impl Bundle {
     pub(crate) fn get_display_name(&self) -> Option<String> {
         get_plist_string!(self, "CFBundleDisplayName")
@@ -249,7 +259,12 @@ impl PlistInfoTrait for Bundle {
     }
 
     fn get_platform_name(&self) -> Option<String> {
-        get_plist_string!(self, "DTPlatformName")
+        get_plist_string!(self, "DTPlatformName").or_else(|| {
+            // Some IPAs (notably tvOS ones) omit DTPlatformName but still
+            // record the platform in CFBundleSupportedPlatforms.
+            get_plist_value!(self, "CFBundleSupportedPlatforms")
+                .and_then(|value| crate::platform_name_from_supported_platforms(&value))
+        })
     }
 }
 
@@ -287,7 +302,8 @@ impl Bundle {
                 DeviceType::Visionos => s.contains("visionos") || s.contains("vision"),
             }
         } else {
-            // If no DTPlatformName present, assume compatible
+            // If neither DTPlatformName nor CFBundleSupportedPlatforms is
+            // present, assume compatible
             true
         }
     }

@@ -141,7 +141,14 @@ impl Package {
                 platform: plist
                     .get("DTPlatformName")
                     .and_then(|value| value.as_string())
-                    .map(str::to_string),
+                    .map(str::to_string)
+                    .or_else(|| {
+                        // Some IPAs (notably tvOS ones) omit DTPlatformName but
+                        // still record the platform in CFBundleSupportedPlatforms.
+                        plist
+                            .get("CFBundleSupportedPlatforms")
+                            .and_then(|value| crate::platform_name_from_supported_platforms(value))
+                    }),
             });
         }
 
@@ -476,7 +483,13 @@ impl PlistInfoTrait for Package {
     }
 
     fn get_platform_name(&self) -> Option<String> {
-        get_plist_dict_value!(self, "DTPlatformName")
+        get_plist_dict_value!(self, "DTPlatformName").or_else(|| {
+            // Fall back to CFBundleSupportedPlatforms when DTPlatformName is
+            // missing, so tvOS IPAs that only list `AppleTVOS` still resolve.
+            self.info_plist_dictionary
+                .get("CFBundleSupportedPlatforms")
+                .and_then(|value| crate::platform_name_from_supported_platforms(value))
+        })
     }
 }
 
@@ -531,6 +544,27 @@ mod tests {
         plist.insert(
             "DTPlatformName".into(),
             plist::Value::String(platform.into()),
+        );
+        let mut data = Vec::new();
+        plist::to_writer_xml(&mut data, &plist::Value::Dictionary(plist)).unwrap();
+        data
+    }
+
+    /// An Info.plist without DTPlatformName that only lists the platform in
+    /// CFBundleSupportedPlatforms, as tvOS IPAs such as Enji do.
+    fn info_plist_without_dt_platform_name(identifier: &str, supported: &str) -> Vec<u8> {
+        let mut plist = plist::Dictionary::new();
+        plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(identifier.into()),
+        );
+        plist.insert(
+            "CFBundleName".into(),
+            plist::Value::String(identifier.rsplit('.').next().unwrap().into()),
+        );
+        plist.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(vec![plist::Value::String(supported.into())]),
         );
         let mut data = Vec::new();
         plist::to_writer_xml(&mut data, &plist::Value::Dictionary(plist)).unwrap();
@@ -607,6 +641,25 @@ mod tests {
         write_package(&package, &[("Payload/README.txt", b"nothing".to_vec())]);
 
         assert!(Package::read_bundle_infos(&package).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_bundle_infos_falls_back_to_cf_bundle_supported_platforms() {
+        let dir = std::env::temp_dir().join(format!("plume_package_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let package = dir.join("app.ipa");
+        write_package(
+            &package,
+            &[(
+                "Payload/MyApp.app/Info.plist",
+                info_plist_without_dt_platform_name("com.example.app", "AppleTVOS"),
+            )],
+        );
+
+        let bundles = Package::read_bundle_infos(&package).unwrap();
+        assert_eq!(bundles[0].platform.as_deref(), Some("appletvos"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
