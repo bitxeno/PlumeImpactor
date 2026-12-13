@@ -80,8 +80,20 @@ impl AccountStore {
         self.path.clone()
     }
 
+    /// Look up a saved account by email. Matching is case-insensitive so a
+    /// caller that only knows a differently-cased address (for example an app
+    /// record saved before the casing changed) still finds the account; an
+    /// exact match is preferred when the store holds more than one case
+    /// variant. The returned account keeps its stored email, which the caller
+    /// uses for Apple authentication.
     pub fn get_account(&self, email: &str) -> Option<&GsaAccount> {
-        self.accounts.get(email)
+        if let Some(account) = self.accounts.get(email) {
+            return Some(account);
+        }
+        self.accounts
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(email))
+            .map(|(_, account)| account)
     }
 
     pub async fn accounts_add(&mut self, account: GsaAccount) -> Result<(), Error> {
@@ -224,5 +236,77 @@ impl AccountStore {
     pub fn remove_refresh_device_sync(&mut self, udid: &str) -> Result<(), Error> {
         self.refreshes.remove(udid);
         self.save_sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(email: &str) -> GsaAccount {
+        GsaAccount::new(
+            email.to_string(),
+            "Name".to_string(),
+            "adsid".to_string(),
+            "token".to_string(),
+            "TEAM".to_string(),
+        )
+    }
+
+    #[test]
+    fn get_account_matches_email_case_insensitively() {
+        let mut store = AccountStore::default();
+        store
+            .accounts_add_sync(account("User@Example.com"))
+            .unwrap();
+
+        // An exact match is returned as-is.
+        assert_eq!(
+            store
+                .get_account("User@Example.com")
+                .map(|a| a.email().as_str()),
+            Some("User@Example.com")
+        );
+        // A differently-cased address still finds the account, and the account
+        // keeps its stored email so Apple auth uses the original casing.
+        assert_eq!(
+            store
+                .get_account("user@example.com")
+                .map(|a| a.email().as_str()),
+            Some("User@Example.com")
+        );
+        assert_eq!(
+            store
+                .get_account("USER@EXAMPLE.COM")
+                .map(|a| a.email().as_str()),
+            Some("User@Example.com")
+        );
+        // An address that is not saved at all is still not found.
+        assert!(store.get_account("other@example.com").is_none());
+    }
+
+    #[test]
+    fn get_account_prefers_exact_case_when_variants_exist() {
+        let mut store = AccountStore::default();
+        store
+            .accounts_add_sync(account("user@example.com"))
+            .unwrap();
+        store
+            .accounts_add_sync(account("User@Example.com"))
+            .unwrap();
+
+        // With both case variants stored, an exact key wins.
+        assert_eq!(
+            store
+                .get_account("user@example.com")
+                .map(|a| a.email().as_str()),
+            Some("user@example.com")
+        );
+        assert_eq!(
+            store
+                .get_account("User@Example.com")
+                .map(|a| a.email().as_str()),
+            Some("User@Example.com")
+        );
     }
 }
