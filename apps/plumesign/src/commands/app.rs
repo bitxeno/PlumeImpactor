@@ -1,14 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use idevice::afc::AfcClient;
+use idevice::afc::opcode::AfcFopenMode;
 use idevice::RsdService;
 use idevice::dvt::message::AuxValue;
+use idevice::house_arrest::HouseArrestClient;
 use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
@@ -16,11 +21,7 @@ use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocke
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use plist::{Dictionary, Value};
-use plume_core::developer::qh::devices::DeviceType;
-use plume_utils::{Device, Package};
-use serde_json::json;
 
-use crate::commands::account::{get_authenticated_account, teams};
 use crate::get_data_path;
 
 #[derive(Debug, Args)]
@@ -35,12 +36,12 @@ pub enum AppCommands {
     /// Enable JIT for an app over an RSD tunnel
     #[command(name = "enable-jit", alias = "enable_jit")]
     EnableJit(EnableJitArgs),
-    /// Show whether an installed app is deactivated (no provisioning profile)
-    State(AppStateArgs),
-    /// Remove an app's provisioning profiles to free a signing slot (app and data stay)
-    Deactivate(AppDeactivateArgs),
-    /// Renew an installed app's profiles to re-activate it (no reinstall)
-    Activate(AppActivateArgs),
+    /// Uninstall an app from the device (frees a free-account signing slot)
+    Uninstall(AppUninstallArgs),
+    /// Back up an installed app's data container to the host
+    Backup(AppBackupArgs),
+    /// Restore a previously saved data container back to the device
+    Restore(AppRestoreArgs),
 }
 
 #[derive(Debug, Args)]
@@ -107,12 +108,28 @@ pub struct RsdTarget {
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Show whether an installed app is deactivated (no provisioning profile)")]
-pub struct AppStateArgs {
+#[command(about = "Uninstall an app from the device (frees a free-account signing slot)")]
+pub struct AppUninstallArgs {
     #[command(flatten)]
     pub target: RsdTarget,
 
-    /// Bundle identifier of the app to inspect
+    /// Bundle identifier of the app to uninstall
+    #[arg(
+        short = 'b',
+        long = "bundle-identifier",
+        visible_aliases = ["bundle-id", "bundleIdentifier"],
+        value_name = "BUNDLE_ID"
+    )]
+    pub bundle_identifier: String,
+}
+
+#[derive(Debug, Args)]
+#[command(about = "Back up an installed app's data container to the host (note: App Group containers shared with widgets/extensions are NOT included)")]
+pub struct AppBackupArgs {
+    #[command(flatten)]
+    pub target: RsdTarget,
+
+    /// Bundle identifier of the app to back up
     #[arg(
         short = 'b',
         long = "bundle-identifier",
@@ -121,18 +138,35 @@ pub struct AppStateArgs {
     )]
     pub bundle_identifier: String,
 
-    /// Print the state as JSON
+    /// Destination directory (default: <data_path>/backups/<udid>/<bundle_id>/)
+    #[arg(short = 'o', long = "output", value_name = "DIR")]
+    pub output: Option<PathBuf>,
+
+    /// Extra top-level container paths to exclude (repeatable).
+    /// SystemData and the container metadata plist are always excluded.
+    #[arg(long = "exclude", value_name = "PATH")]
+    pub exclude: Vec<String>,
+
+    /// Exclude Library/Caches (included by default; many apps keep real data there)
+    #[arg(long = "exclude-caches")]
+    pub exclude_caches: bool,
+
+    /// Include tmp (excluded by default)
+    #[arg(long = "include-tmp")]
+    pub include_tmp: bool,
+
+    /// Overwrite an existing backup directory instead of refusing
     #[arg(long)]
-    pub json: bool,
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Remove an app's provisioning profiles to free a signing slot (app and data stay)")]
-pub struct AppDeactivateArgs {
+#[command(about = "Restore a previously saved data container back to the device")]
+pub struct AppRestoreArgs {
     #[command(flatten)]
     pub target: RsdTarget,
 
-    /// Bundle identifier of the app to deactivate
+    /// Bundle identifier of the app to restore into
     #[arg(
         short = 'b',
         long = "bundle-identifier",
@@ -141,41 +175,21 @@ pub struct AppDeactivateArgs {
     )]
     pub bundle_identifier: String,
 
-    /// Extra bundle identifiers whose profiles must never be removed
-    #[arg(long = "protect", value_name = "BUNDLE_ID")]
-    pub protect: Vec<String>,
-}
+    /// Source directory (default: <data_path>/backups/<udid>/<bundle_id>/)
+    #[arg(long = "input", value_name = "DIR")]
+    pub input: Option<PathBuf>,
 
-#[derive(Debug, Args)]
-#[command(about = "Renew an installed app's profiles to re-activate it (no reinstall)")]
-pub struct AppActivateArgs {
-    #[command(flatten)]
-    pub target: RsdTarget,
-
-    /// Bundle identifier of the app to activate
-    #[arg(
-        short = 'b',
-        long = "bundle-identifier",
-        visible_aliases = ["bundle-id", "bundleIdentifier"],
-        value_name = "BUNDLE_ID"
-    )]
-    pub bundle_identifier: String,
-
-    /// The app bundle or package used to sign it again (.app or .ipa)
-    #[arg(long, value_name = "PACKAGE")]
-    pub package: PathBuf,
-
-    /// Account email to use (defaults to the selected account)
-    #[arg(short = 'u', long = "username", value_name = "EMAIL")]
-    pub username: Option<String>,
+    /// Delete existing files in the target container that are not in the backup
+    #[arg(long)]
+    pub clean: bool,
 }
 
 pub async fn execute(args: AppArgs) -> Result<()> {
     match args.command {
         AppCommands::EnableJit(jit_args) => enable_jit(jit_args).await,
-        AppCommands::State(state_args) => show_state(state_args).await,
-        AppCommands::Deactivate(deactivate_args) => deactivate(deactivate_args).await,
-        AppCommands::Activate(activate_args) => activate(activate_args).await,
+        AppCommands::Uninstall(args) => uninstall_app(args).await,
+        AppCommands::Backup(args) => backup_app(args).await,
+        AppCommands::Restore(args) => restore_app(args).await,
     }
 }
 
@@ -359,7 +373,7 @@ async fn enable_jit(args: EnableJitArgs) -> Result<()> {
     Ok(())
 }
 
-// MARK: - Deactivate / activate (RSD)
+// MARK: - RSD tunnel helpers
 
 /// Opens an RSD tunnel to the device and returns the TCP handle plus the
 /// handshake. Every app-state command runs over this.
@@ -405,20 +419,15 @@ async fn open_rsd_tunnel(
     Ok((handle, handshake, host_name))
 }
 
-/// Reads the device identity from lockdown over an established RSD tunnel.
-async fn device_identity(
+/// Reads the device UDID from lockdown over an established RSD tunnel.
+async fn device_udid(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
-) -> Result<(String, String, DeviceType)> {
+) -> Result<String> {
     let mut lockdown = LockdownClient::connect_rsd(handle, handshake).await?;
     let value = lockdown.get_value(None, None).await?;
     let dict = value.as_dictionary();
 
-    let name = dict
-        .and_then(|d| d.get("DeviceName"))
-        .and_then(|v| v.as_string())
-        .unwrap_or_default()
-        .to_string();
     let udid = dict
         .and_then(|d| d.get("UniqueDeviceID"))
         .and_then(|v| v.as_string())
@@ -431,259 +440,281 @@ async fn device_identity(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    let device_class = dict
-        .and_then(|d| d.get("DeviceClass"))
-        .and_then(|v| v.as_string())
-        .unwrap_or_default()
-        .to_string();
-    let device_type = match DeviceType::from_string(&device_class) {
-        DeviceType::Any => {
-            let product_type = dict
-                .and_then(|d| d.get("ProductType"))
-                .and_then(|v| v.as_string())
-                .unwrap_or_default();
-            if product_type.starts_with("AppleTV") {
-                DeviceType::Tvos
-            } else {
-                DeviceType::Any
-            }
-        }
-        device_type => device_type,
-    };
-
-    Ok((name, udid, device_type))
+    Ok(udid)
 }
 
-/// Lists installed user apps and resolves `requested` to the installed bundle
-/// identifier (signing appends `.{team_id}`, so a plain id has to be matched by
-/// prefix).
-async fn resolve_installed_apps(
-    handle: &mut AdapterHandle,
-    handshake: &mut RsdHandshake,
-    requested: &str,
-) -> Result<(HashMap<String, Value>, String)> {
-    let mut ip = InstallationProxyClient::connect_rsd(handle, handshake).await?;
-    let apps = ip.get_apps(Some("User"), None).await?;
-    let resolved = match_installed_bundle_id(requested, &apps)?;
-    Ok((apps, resolved))
+/// The default on-host backup directory for a device/app pair.
+fn default_backup_dir(udid: &str, bundle_id: &str) -> PathBuf {
+    get_data_path()
+        .join("backups")
+        .join(udid)
+        .join(bundle_id)
 }
 
-async fn installed_profiles(
-    handle: &mut AdapterHandle,
-    handshake: &mut RsdHandshake,
-) -> Result<Vec<plume_core::MobileProvision>> {
-    let device = Device {
-        name: String::new(),
-        udid: String::new(),
-        device_id: 0,
-        usbmuxd_device: None,
-        is_mac: false,
-    };
-    device.installed_profiles_rsd(handle, handshake).await.map_err(Into::into)
-}
+// MARK: - Uninstall
 
-/// Whether a bundle id is the app itself or an extension bundled under it.
-fn profile_is_under(bundle_id: &str, app_id: &str) -> bool {
-    bundle_id == app_id || bundle_id.starts_with(&format!("{app_id}."))
-}
-
-async fn show_state(args: AppStateArgs) -> Result<()> {
+async fn uninstall_app(args: AppUninstallArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
-
-    // Resolve softly: an app that is not installed reports installed=false
-    // instead of failing the query.
     let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
     let apps = ip.get_apps(Some("User"), None).await?;
-    let resolved = if apps.contains_key(&args.bundle_identifier) {
-        Some(args.bundle_identifier.clone())
-    } else {
-        let prefix = format!("{}.", args.bundle_identifier);
-        apps.keys().find(|id| id.starts_with(&prefix)).cloned()
-    };
-    let installed = resolved.is_some();
-    let resolved = resolved.unwrap_or_else(|| args.bundle_identifier.clone());
+    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
 
-    let profiles = installed_profiles(&mut handle, &mut handshake).await?;
-    let under: Vec<&plume_core::MobileProvision> = profiles
-        .iter()
-        .filter(|p| {
-            p.bundle_id()
-                .is_some_and(|bundle_id| profile_is_under(&bundle_id, &resolved))
-        })
-        .collect();
-
-    // The app is deactivated when it is installed but its own bundle has no
-    // provisioning profile left. Extensions do not decide the state.
-    let has_main_profile = under
-        .iter()
-        .any(|p| p.bundle_id().as_deref() == Some(resolved.as_str()));
-    let deactivated = installed && !has_main_profile;
-
-    if args.json {
-        let profiles_json: Vec<Value> = under
-            .iter()
-            .map(|p| {
-                let mut dict = Dictionary::new();
-                dict.insert(
-                    "bundleId".to_string(),
-                    Value::String(p.bundle_id().unwrap_or_default()),
-                );
-                if let Some(uuid) = p.uuid() {
-                    dict.insert("uuid".to_string(), Value::String(uuid.to_string()));
-                }
-                dict.insert(
-                    "expires".to_string(),
-                    Value::String(p.expiration_date().to_xml_format()),
-                );
-                Value::Dictionary(dict)
-            })
-            .collect();
-
-        let output = json!({
-            "requestedBundleId": args.bundle_identifier,
-            "bundleId": resolved,
-            "installed": installed,
-            "deactivated": deactivated,
-            "profiles": profiles_json,
-        });
-        println!("{}", serde_json::to_string_pretty(&output)?);
-    } else {
-        log::info!(
-            "App {resolved}: installed={installed}, deactivated={deactivated}, profiles={}",
-            under.len()
-        );
-        for profile in &under {
-            log::info!(
-                "  - {} (uuid {}, expires {})",
-                profile.bundle_id().unwrap_or_default(),
-                profile.uuid().unwrap_or("<none>"),
-                profile.expiration_date().to_xml_format()
-            );
-        }
-    }
-
+    log::info!("Uninstalling {resolved} from the device");
+    ip.uninstall(resolved.clone(), None).await.map_err(|e| {
+        anyhow::anyhow!("failed to uninstall {resolved}: {e:?}")
+    })?;
+    log::info!("SUCCESS: uninstalled {resolved}");
     Ok(())
 }
 
-async fn deactivate(args: AppDeactivateArgs) -> Result<()> {
-    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
-    let (_apps, resolved) = resolve_installed_apps(&mut handle, &mut handshake, &args.bundle_identifier).await?;
-    let (_name, udid, _device_type) = device_identity(&mut handle, &mut handshake).await?;
+// MARK: - Backup / restore (house_arrest over RSD)
 
-    // Anything the caller asked to protect is never removed.
-    let protect: HashSet<String> = args.protect.into_iter().collect();
+/// Paths that are never backed up: container system metadata and volatile data.
+const ALWAYS_EXCLUDED_TOP: &[&str] = &["SystemData", ".com.apple.mobile_container_manager.metadata.plist"];
 
-    log::info!("Deactivating {resolved}: removing its provisioning profiles from device {udid}");
-    let removed = remove_profiles_for_apps(&mut handle, &mut handshake, &resolved, &protect).await?;
-
-    if removed.is_empty() {
-        log::warn!("No provisioning profiles found for {resolved}; it was already deactivated");
-    } else {
-        log::info!(
-            "Removed {} provisioning profile(s): {}",
-            removed.len(),
-            removed.join(", ")
-        );
+fn is_excluded(
+    rel: &str,
+    args: &AppBackupArgs,
+) -> bool {
+    // rel uses '/' separators and is relative to the container root.
+    let top = rel.split('/').next().unwrap_or(rel);
+    if ALWAYS_EXCLUDED_TOP.contains(&top) {
+        return true;
     }
+    if args.exclude_caches && (top == "Library" && rel.starts_with("Library/Caches")) {
+        return true;
+    }
+    if !args.include_tmp && top == "tmp" {
+        return true;
+    }
+    args.exclude.iter().any(|ex| {
+        let ex = ex.trim_start_matches('/').trim_end_matches('/');
+        rel == ex || rel.starts_with(&format!("{ex}/"))
+    })
+}
+
+/// Recursively download a device AFC directory tree into `dest`.
+/// `rel` is the path relative to the container root; device paths start at '/'.
+async fn backup_tree(
+    afc: &mut AfcClient,
+    rel: &str,
+    dest: &Path,
+    args: &AppBackupArgs,
+    stats: &mut (usize, u64),
+) -> Result<()> {
+    let device_path = if rel.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{rel}")
+    };
+    let entries = afc.list_dir(device_path.clone()).await.map_err(|e| {
+        anyhow::anyhow!("failed to list {device_path}: {e:?}")
+    })?;
+
+    fs::create_dir_all(dest)?;
+    for name in entries {
+        if name == "." || name == ".." {
+            continue;
+        }
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if is_excluded(&child_rel, args) {
+            log::debug!("backup: skipping excluded {child_rel}");
+            continue;
+        }
+        let child_device = format!("/{child_rel}");
+        let info = afc.get_file_info(child_device.clone()).await.map_err(|e| {
+            anyhow::anyhow!("failed to get file info for {child_device}: {e:?}")
+        })?;
+        let child_dest = dest.join(&name);
+        match info.st_ifmt.as_str() {
+            "S_IFDIR" => {
+                Box::pin(backup_tree(afc, &child_rel, &child_dest, args, stats)).await?;
+            }
+            "S_IFREG" => {
+                let mut file = afc.open(child_device.clone(), AfcFopenMode::RdOnly).await.map_err(|e| {
+                    anyhow::anyhow!("failed to open {child_device}: {e:?}")
+                })?;
+                let data = file.read_entire().await.map_err(|e| {
+                    anyhow::anyhow!("failed to read {child_device}: {e:?}")
+                })?;
+                file.close().await.map_err(|e| {
+                    anyhow::anyhow!("failed to close {child_device}: {e:?}")
+                })?;
+                if let Some(parent) = child_dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = fs::File::create(&child_dest)?;
+                out.write_all(&data)?;
+                stats.0 += 1;
+                stats.1 += data.len() as u64;
+                log::info!("backup: {child_rel} ({} bytes)", data.len());
+            }
+            other => {
+                log::warn!("backup: skipping {child_rel} (unsupported type {other})");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn backup_app(args: AppBackupArgs) -> Result<()> {
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+    let udid = device_udid(&mut handle, &mut handshake).await?;
+    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let apps = ip.get_apps(Some("User"), None).await?;
+    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
+
+    let dest = args.output.clone().unwrap_or_else(|| default_backup_dir(&udid, &resolved));
+    if dest.exists() && !args.force {
+        return Err(anyhow::anyhow!(
+            "backup destination {} already exists; pass --force to overwrite",
+            dest.display()
+        ));
+    }
+    // Write to a temp dir first, then swap into place on success.
+    let staging: PathBuf = get_data_path()
+        .join("backups")
+        .join(".staging")
+        .join(format!("{}-{}", resolved, std::process::id()));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+
+    log::info!("Backing up {resolved} to {}", dest.display());
+    log::warn!(
+        "App Group containers shared with widgets/extensions are not accessible via house_arrest and are NOT included in this backup"
+    );
+    let ha = HouseArrestClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let mut afc = ha.vend_container(resolved.clone()).await.map_err(|e| {
+        anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
+    })?;
+
+    let mut stats = (0usize, 0u64);
+    let result = backup_tree(&mut afc, "", &staging, &args, &mut stats).await;
+
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staging, &dest)?;
+
     log::info!(
-        "Deactivated {resolved}: the app and its data stay on the device but it won't open until it is activated again"
+        "SUCCESS: backed up {} files ({} bytes) from {resolved} to {}",
+        stats.0,
+        stats.1,
+        dest.display()
     );
     Ok(())
 }
 
-async fn activate(args: AppActivateArgs) -> Result<()> {
-    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
-
-    // Activation renews the app's provisioning profiles; it never reinstalls.
-    // That needs the app to be on the device, so read the installed apps first
-    // and stop early when it is not.
-    let apps = {
-        let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
-        ip.get_apps(Some("User"), None).await?
-    };
-    let (device_name, device_udid, device_type) = device_identity(&mut handle, &mut handshake).await?;
-    let device = Device {
-        name: device_name,
-        udid: device_udid,
-        device_id: 0,
-        usbmuxd_device: None,
-        is_mac: false,
-    };
-
-    let session = get_authenticated_account(args.username.clone()).await?;
-    let team_id = teams(&session).await?;
-
-    // Resolve the identifier the app is installed under. Signing appends the
-    // team id to the sanitized bundle identifier, so prefer an exact or
-    // prefix match for --bundle-id and otherwise derive it from the package's
-    // Info.plist (read straight from the zip, without extracting it).
-    let resolved = if apps.contains_key(&args.bundle_identifier) {
-        args.bundle_identifier.clone()
-    } else if let Some(id) = apps
-        .keys()
-        .filter(|id| id.starts_with(&format!("{}.", args.bundle_identifier)))
-        .min()
-        .cloned()
-    {
-        id
+/// Recursively upload a host directory tree into a device AFC directory.
+async fn restore_tree(
+    afc: &mut AfcClient,
+    rel: &str,
+    src: &Path,
+    stats: &mut (usize, u64),
+) -> Result<()> {
+    let device_path = if rel.is_empty() {
+        "/".to_string()
     } else {
-        let infos = Package::read_bundle_infos(&args.package)?;
-        let main = infos
-            .first()
-            .filter(|bundle| bundle.is_main_app)
-            .ok_or_else(|| anyhow::anyhow!("No main app bundle found in package"))?;
-        let clean: String = main
-            .identifier
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-            .collect();
-        format!("{clean}.{team_id}")
+        format!("/{rel}")
     };
-    if !apps.contains_key(&resolved) {
-        return Err(anyhow::anyhow!(
-            "{resolved} is not installed on the device, so it can't be activated by reinstalling its profiles"
-        ));
+    // Create the directory if it does not exist yet.
+    if !rel.is_empty() {
+        // ignore "already exists" errors
+        let _ = afc.mk_dir(device_path.clone()).await;
     }
 
-    // Renew the profiles straight from the package's Info.plist entries and the
-    // profiles already on the device: no extraction, no reading the executable,
-    // no certificate work. The app on the device keeps its signature.
-    crate::commands::sign_rsd::renew_profiles(
-        &session,
-        &team_id,
-        &args.package,
-        Some(resolved.as_str()),
-        false,
-        &device,
-        &mut handle,
-        &mut handshake,
-        device_type,
-    )
-    .await?;
-
-    log::info!("SUCCESS: {resolved} activated");
+    let mut entries: Vec<_> = fs::read_dir(src)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let child_device = format!("/{child_rel}");
+        let path = entry.path();
+        if path.is_dir() {
+            Box::pin(restore_tree(afc, &child_rel, &path, stats)).await?;
+        } else if path.is_file() {
+            let mut input = fs::File::open(&path)?;
+            let mut data = Vec::new();
+            input.read_to_end(&mut data)?;
+            let mut file = afc.open(child_device.clone(), AfcFopenMode::WrOnly).await.map_err(|e| {
+                anyhow::anyhow!("failed to open {child_device} for write: {e:?}")
+            })?;
+            file.write_entire(&data).await.map_err(|e| {
+                anyhow::anyhow!("failed to write {child_device}: {e:?}")
+            })?;
+            file.close().await.map_err(|e| {
+                anyhow::anyhow!("failed to close {child_device}: {e:?}")
+            })?;
+            stats.0 += 1;
+            stats.1 += data.len() as u64;
+            log::info!("restore: {child_rel} ({} bytes)", data.len());
+        }
+    }
     Ok(())
 }
 
-/// Removes the provisioning profiles of `resolved` and every extension bundled
-/// under it. Kept a thin wrapper so `deactivate` stays readable.
-async fn remove_profiles_for_apps(
-    handle: &mut AdapterHandle,
-    handshake: &mut RsdHandshake,
-    resolved: &str,
-    protect: &HashSet<String>,
-) -> Result<Vec<String>> {
-    let device = Device {
-        name: String::new(),
-        udid: String::new(),
-        device_id: 0,
-        usbmuxd_device: None,
-        is_mac: false,
-    };
-    device
-        .remove_profiles_for_apps_rsd(handle, handshake, &[resolved.to_string()], protect)
-        .await
-        .map_err(Into::into)
+async fn restore_app(args: AppRestoreArgs) -> Result<()> {
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+    let udid = device_udid(&mut handle, &mut handshake).await?;
+    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let apps = ip.get_apps(Some("User"), None).await?;
+    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
+
+    let src = args.input.clone().unwrap_or_else(|| default_backup_dir(&udid, &resolved));
+    if !src.is_dir() {
+        return Err(anyhow::anyhow!(
+            "backup directory {} does not exist",
+            src.display()
+        ));
+    }
+
+    log::info!("Restoring {resolved} from {}", src.display());
+    let ha = HouseArrestClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let mut afc = ha.vend_container(resolved.clone()).await.map_err(|e| {
+        anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
+    })?;
+
+    if args.clean {
+        // Remove everything except excluded top-level entries.
+        let entries = afc.list_dir("/").await.map_err(|e| anyhow::anyhow!("failed to list container: {e:?}"))?;
+        for name in entries {
+            if name == "." || name == ".." || ALWAYS_EXCLUDED_TOP.contains(&name.as_str()) {
+                continue;
+            }
+            log::info!("restore: cleaning /{name}");
+            if let Err(e) = afc.remove_all(format!("/{name}")).await {
+                log::warn!("restore: failed to clean /{name}: {e:?}");
+            }
+        }
+    }
+
+    let mut stats = (0usize, 0u64);
+    restore_tree(&mut afc, "", &src, &mut stats).await?;
+
+    log::info!(
+        "SUCCESS: restored {} files ({} bytes) into {resolved}",
+        stats.0,
+        stats.1
+    );
+    Ok(())
 }
 
 async fn resolve_bundle_identifier(
