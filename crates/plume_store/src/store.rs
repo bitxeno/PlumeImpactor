@@ -81,7 +81,15 @@ impl AccountStore {
     }
 
     pub fn get_account(&self, email: &str) -> Option<&GsaAccount> {
-        self.accounts.get(email)
+        self.accounts.get(email).or_else(|| {
+            self.accounts
+                .iter()
+                .find(|(stored_email, account)| {
+                    stored_email.eq_ignore_ascii_case(email)
+                        || account.email().eq_ignore_ascii_case(email)
+                })
+                .map(|(_, account)| account)
+        })
     }
 
     pub async fn accounts_add(&mut self, account: GsaAccount) -> Result<(), Error> {
@@ -224,5 +232,49 @@ impl AccountStore {
     pub fn remove_refresh_device_sync(&mut self, udid: &str) -> Result<(), Error> {
         self.refreshes.remove(udid);
         self.save_sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_account_matches_email_without_case_sensitivity() {
+        let email = "Mixed.Case@example.com";
+        let account = GsaAccount::new(
+            email.to_string(),
+            "Test".to_string(),
+            "adsid".to_string(),
+            "token".to_string(),
+            "team".to_string(),
+        );
+        let mut store = AccountStore::default();
+        store.accounts.insert(email.to_string(), account);
+
+        let found = store.get_account("mixed.case@example.com").unwrap();
+        assert_eq!(found.email(), email);
+    }
+
+    #[test]
+    fn get_account_prefers_exact_email_key() {
+        let mut store = AccountStore::default();
+        for email in ["User@example.com", "user@example.com"] {
+            store.accounts.insert(
+                email.to_string(),
+                GsaAccount::new(
+                    email.to_string(),
+                    "Test".to_string(),
+                    "adsid".to_string(),
+                    "token".to_string(),
+                    "team".to_string(),
+                ),
+            );
+        }
+
+        assert_eq!(
+            store.get_account("user@example.com").unwrap().email(),
+            "user@example.com"
+        );
     }
 }
