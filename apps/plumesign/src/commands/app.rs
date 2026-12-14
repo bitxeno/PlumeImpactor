@@ -147,8 +147,12 @@ pub struct AppBackupArgs {
     #[arg(long = "exclude", value_name = "PATH")]
     pub exclude: Vec<String>,
 
-    /// Exclude Library/Caches (included by default; many apps keep real data there)
-    #[arg(long = "exclude-caches")]
+    /// Force-include Library/Caches (default: included on tvOS, excluded on iOS)
+    #[arg(long = "include-caches", conflicts_with = "exclude_caches")]
+    pub include_caches: bool,
+
+    /// Force-exclude Library/Caches (default: excluded on iOS, included on tvOS)
+    #[arg(long = "exclude-caches", conflicts_with = "include_caches")]
     pub exclude_caches: bool,
 
     /// Include tmp (excluded by default)
@@ -419,11 +423,11 @@ async fn open_rsd_tunnel(
     Ok((handle, handshake, host_name))
 }
 
-/// Reads the device UDID from lockdown over an established RSD tunnel.
-async fn device_udid(
+/// Reads the device UDID and whether it is a tvOS device over an established RSD tunnel.
+async fn device_info(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let mut lockdown = LockdownClient::connect_rsd(handle, handshake).await?;
     let value = lockdown.get_value(None, None).await?;
     let dict = value.as_dictionary();
@@ -440,7 +444,20 @@ async fn device_udid(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    Ok(udid)
+
+    let product_type = dict
+        .and_then(|d| d.get("ProductType"))
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let device_class = dict
+        .and_then(|d| d.get("DeviceClass"))
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let is_tvos = product_type.starts_with("AppleTV")
+        || device_class.to_lowercase().contains("tvos")
+        || device_class.to_lowercase().contains("appletv");
+
+    Ok((udid, is_tvos))
 }
 
 /// The default on-host backup directory for a device/app pair.
@@ -475,13 +492,14 @@ const ALWAYS_EXCLUDED_TOP: &[&str] = &["SystemData", ".com.apple.mobile_containe
 fn is_excluded(
     rel: &str,
     args: &AppBackupArgs,
+    backup_caches: bool,
 ) -> bool {
     // rel uses '/' separators and is relative to the container root.
     let top = rel.split('/').next().unwrap_or(rel);
     if ALWAYS_EXCLUDED_TOP.contains(&top) {
         return true;
     }
-    if args.exclude_caches && (top == "Library" && rel.starts_with("Library/Caches")) {
+    if !backup_caches && (top == "Library" && rel.starts_with("Library/Caches")) {
         return true;
     }
     if !args.include_tmp && top == "tmp" {
@@ -500,6 +518,7 @@ async fn backup_tree(
     rel: &str,
     dest: &Path,
     args: &AppBackupArgs,
+    backup_caches: bool,
     stats: &mut (usize, u64),
 ) -> Result<()> {
     let device_path = if rel.is_empty() {
@@ -521,7 +540,7 @@ async fn backup_tree(
         } else {
             format!("{rel}/{name}")
         };
-        if is_excluded(&child_rel, args) {
+        if is_excluded(&child_rel, args, backup_caches) {
             log::debug!("backup: skipping excluded {child_rel}");
             continue;
         }
@@ -532,7 +551,7 @@ async fn backup_tree(
         let child_dest = dest.join(&name);
         match info.st_ifmt.as_str() {
             "S_IFDIR" => {
-                Box::pin(backup_tree(afc, &child_rel, &child_dest, args, stats)).await?;
+                Box::pin(backup_tree(afc, &child_rel, &child_dest, args, backup_caches, stats)).await?;
             }
             "S_IFREG" => {
                 let mut file = afc.open(child_device.clone(), AfcFopenMode::RdOnly).await.map_err(|e| {
@@ -563,10 +582,19 @@ async fn backup_tree(
 
 async fn backup_app(args: AppBackupArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
-    let udid = device_udid(&mut handle, &mut handshake).await?;
+    let (udid, is_tvos) = device_info(&mut handle, &mut handshake).await?;
     let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
     let apps = ip.get_apps(Some("User"), None).await?;
     let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
+
+    // Caches hold real data on tvOS but are disposable on iOS by default.
+    let backup_caches = if args.include_caches {
+        true
+    } else if args.exclude_caches {
+        false
+    } else {
+        is_tvos
+    };
 
     let dest = args.output.clone().unwrap_or_else(|| default_backup_dir(&udid, &resolved));
     if dest.exists() && !args.force {
@@ -585,7 +613,12 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
     }
     fs::create_dir_all(&staging)?;
 
-    log::info!("Backing up {resolved} to {}", dest.display());
+    log::info!(
+        "Backing up {resolved} to {} (caches: {}, platform: {})",
+        dest.display(),
+        if backup_caches { "included" } else { "excluded" },
+        if is_tvos { "tvOS" } else { "iOS" }
+    );
     log::warn!(
         "App Group containers shared with widgets/extensions are not accessible via house_arrest and are NOT included in this backup"
     );
@@ -595,7 +628,7 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
     })?;
 
     let mut stats = (0usize, 0u64);
-    let result = backup_tree(&mut afc, "", &staging, &args, &mut stats).await;
+    let result = backup_tree(&mut afc, "", &staging, &args, backup_caches, &mut stats).await;
 
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&staging);
@@ -673,7 +706,7 @@ async fn restore_tree(
 
 async fn restore_app(args: AppRestoreArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
-    let udid = device_udid(&mut handle, &mut handshake).await?;
+    let (udid, _is_tvos) = device_info(&mut handle, &mut handshake).await?;
     let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
     let apps = ip.get_apps(Some("User"), None).await?;
     let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
