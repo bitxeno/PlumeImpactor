@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::get_data_path;
@@ -35,14 +36,9 @@ pub struct ImportArgs {
     /// Team ID mapping to the certificate (required if offline)
     #[arg(short = 't', long = "team", value_name = "TEAM_ID")]
     pub team_id: Option<String>,
-    /// Password for the P12 file
-    #[arg(
-        short = 'p',
-        long = "password",
-        value_name = "PASSWORD",
-        required = true
-    )]
-    pub password: String,
+    /// Password for the P12 file (will prompt from stdin if not provided)
+    #[arg(short = 'p', long = "password", value_name = "PASSWORD")]
+    pub password: Option<String>,
     /// Input path for the P12 file
     #[arg(short = 'i', long = "input", value_name = "PATH", required = true)]
     pub input: PathBuf,
@@ -56,14 +52,9 @@ pub struct ExportArgs {
     /// Team ID containing the certificate
     #[arg(short = 't', long = "team", value_name = "TEAM_ID")]
     pub team_id: Option<String>,
-    /// Password for the P12 file
-    #[arg(
-        short = 'p',
-        long = "password",
-        value_name = "PASSWORD",
-        required = true
-    )]
-    pub password: String,
+    /// Password for the P12 file (will prompt from stdin if not provided)
+    #[arg(short = 'p', long = "password", value_name = "PASSWORD")]
+    pub password: Option<String>,
     /// Output path for the P12 file
     #[arg(short = 'o', long = "output", value_name = "PATH", required = true)]
     pub output: PathBuf,
@@ -107,6 +98,31 @@ pub async fn execute(args: CertificateArgs) -> Result<()> {
         CertificateCommands::Export(export_args) => export(export_args).await,
         CertificateCommands::Import(import_args) => import(import_args).await,
     }
+}
+
+/// Returns the password from `-p` when given, otherwise reads the first line
+/// from stdin (the same fallback `account login` uses, so callers such as
+/// atvloadly can pipe the password instead of exposing it in argv).
+///
+/// Called before any other stdin consumer runs. An empty line is a valid
+/// empty password; immediate EOF with no input at all is an error.
+fn resolve_password(password: Option<String>) -> Result<String> {
+    if let Some(password) = password {
+        return Ok(password);
+    }
+
+    print!("Enter P12 password: ");
+    std::io::stdout().flush()?;
+
+    let mut input = String::new();
+    let read = std::io::stdin().read_line(&mut input)?;
+    if read == 0 {
+        return Err(anyhow::anyhow!(
+            "no password provided: pass -p or pipe it via stdin"
+        ));
+    }
+
+    Ok(input.trim().to_string())
 }
 
 async fn list(args: ListArgs) -> Result<()> {
@@ -190,6 +206,10 @@ async fn revoke(args: RevokeArgs) -> Result<()> {
 }
 
 async fn export(args: ExportArgs) -> Result<()> {
+    // Resolve the password before touching the session so an interactive
+    // team selection can never consume the first stdin line.
+    let password = resolve_password(args.password)?;
+
     let session = get_authenticated_account(args.username).await?;
 
     let team_id = if args.team_id.is_none() {
@@ -201,7 +221,7 @@ async fn export(args: ExportArgs) -> Result<()> {
     let config_path = get_data_path();
 
     let p12_data =
-        CertificateIdentity::export_pkcs12(&session, config_path, &team_id, &args.password).await?;
+        CertificateIdentity::export_pkcs12(&session, config_path, &team_id, &password).await?;
 
     std::fs::write(&args.output, p12_data)?;
     log::info!("Successfully exported P12 certificate to {:?}", args.output);
@@ -210,6 +230,10 @@ async fn export(args: ExportArgs) -> Result<()> {
 }
 
 async fn import(args: ImportArgs) -> Result<()> {
+    // Resolve the password before touching the session so an interactive
+    // team selection can never consume the first stdin line.
+    let password = resolve_password(args.password)?;
+
     let session = get_authenticated_account(args.username).await?;
 
     let team_id = if args.team_id.is_none() {
@@ -221,7 +245,7 @@ async fn import(args: ImportArgs) -> Result<()> {
     let p12_data = std::fs::read(&args.input)?;
     let config_path = get_data_path();
 
-    CertificateIdentity::import_pkcs12(&session, config_path, &team_id, &p12_data, &args.password)
+    CertificateIdentity::import_pkcs12(&session, config_path, &team_id, &p12_data, &password)
         .await?;
 
     log::info!(
