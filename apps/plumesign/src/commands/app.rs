@@ -5,6 +5,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     str::FromStr,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -511,6 +512,173 @@ fn is_excluded(
     })
 }
 
+// MARK: - Progress reporting
+
+/// Prefix of the machine-readable progress lines printed to stdout by
+/// `app backup` and `app restore`.
+const PROGRESS_PREFIX: &str = "PLUMESIGN_PROGRESS ";
+
+/// Minimum interval between two copy progress lines: a tree with many small
+/// files would otherwise flood the pipe.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Builds one progress event line: `PLUMESIGN_PROGRESS {json}`.
+fn progress_event(
+    phase: &str,
+    stage: &str,
+    done_files: usize,
+    total_files: usize,
+    done_bytes: u64,
+    total_bytes: u64,
+    path: Option<&str>,
+) -> String {
+    let mut event = serde_json::json!({
+        "phase": phase,
+        "stage": stage,
+        "done_files": done_files,
+        "total_files": total_files,
+        "done_bytes": done_bytes,
+        "total_bytes": total_bytes,
+    });
+    if let Some(path) = path {
+        event["path"] = serde_json::Value::String(path.to_string());
+    }
+    format!("{PROGRESS_PREFIX}{event}")
+}
+
+/// Whether a copied file should produce a progress line: always for the last
+/// file, otherwise only after PROGRESS_INTERVAL has passed.
+fn should_emit_progress(done_files: usize, total_files: usize, elapsed: Duration) -> bool {
+    done_files == total_files || elapsed >= PROGRESS_INTERVAL
+}
+
+/// Prints line-delimited JSON progress events to stdout so the host can show
+/// the current step and progress of a backup or restore.
+struct ProgressReporter {
+    phase: &'static str,
+    total_files: usize,
+    total_bytes: u64,
+    last_emit: Option<Instant>,
+}
+
+impl ProgressReporter {
+    fn new(phase: &'static str) -> Self {
+        Self {
+            phase,
+            total_files: 0,
+            total_bytes: 0,
+            last_emit: None,
+        }
+    }
+
+    fn emit(&mut self, stage: &str, done_files: usize, done_bytes: u64, path: Option<&str>) {
+        println!(
+            "{}",
+            progress_event(
+                self.phase,
+                stage,
+                done_files,
+                self.total_files,
+                done_bytes,
+                self.total_bytes,
+                path
+            )
+        );
+        self.last_emit = Some(Instant::now());
+    }
+
+    /// scan_start reports that the pre-walk that counts the tree has begun.
+    fn scan_start(&mut self) {
+        self.emit("scan", 0, 0, None);
+    }
+
+    /// scan_done reports the totals the pre-walk found.
+    fn scan_done(&mut self, total_files: usize, total_bytes: u64) {
+        self.total_files = total_files;
+        self.total_bytes = total_bytes;
+        self.emit("scan", 0, 0, None);
+    }
+
+    /// report_file records one copied file, throttled except for the last one.
+    fn report_file(&mut self, done_files: usize, done_bytes: u64, path: &str) {
+        let elapsed = self
+            .last_emit
+            .map(|t| t.elapsed())
+            .unwrap_or(PROGRESS_INTERVAL);
+        if should_emit_progress(done_files, self.total_files, elapsed) {
+            self.emit("copy", done_files, done_bytes, Some(path));
+        }
+    }
+
+    fn done(&mut self, done_files: usize, done_bytes: u64) {
+        self.emit("done", done_files, done_bytes, None);
+    }
+}
+
+/// Counts the files and bytes a backup would copy without reading any file.
+/// Mirrors backup_tree's traversal and exclusion rules so the totals match.
+async fn scan_tree(
+    afc: &mut AfcClient,
+    rel: &str,
+    args: &AppBackupArgs,
+    backup_caches: bool,
+    stats: &mut (usize, u64),
+) -> Result<()> {
+    let device_path = if rel.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{rel}")
+    };
+    let entries = afc.list_dir(device_path.clone()).await.map_err(|e| {
+        anyhow::anyhow!("failed to list {device_path}: {e:?}")
+    })?;
+
+    for name in entries {
+        if name == "." || name == ".." {
+            continue;
+        }
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if is_excluded(&child_rel, args, backup_caches) {
+            continue;
+        }
+        let child_device = format!("/{child_rel}");
+        let info = afc.get_file_info(child_device.clone()).await.map_err(|e| {
+            anyhow::anyhow!("failed to get file info for {child_device}: {e:?}")
+        })?;
+        match info.st_ifmt.as_str() {
+            "S_IFDIR" => {
+                Box::pin(scan_tree(afc, &child_rel, args, backup_caches, stats)).await?;
+            }
+            "S_IFREG" => {
+                stats.0 += 1;
+                stats.1 += info.size as u64;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Counts the files and bytes of a local directory tree (the source of a
+/// restore) without reading any file.
+fn count_local_tree(dir: &Path, stats: &mut (usize, u64)) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            count_local_tree(&path, stats)?;
+        } else if path.is_file() {
+            stats.0 += 1;
+            stats.1 += entry.metadata()?.len();
+        }
+    }
+    Ok(())
+}
+
 /// Recursively download a device AFC directory tree into `dest`.
 /// `rel` is the path relative to the container root; device paths start at '/'.
 async fn backup_tree(
@@ -520,6 +688,7 @@ async fn backup_tree(
     args: &AppBackupArgs,
     backup_caches: bool,
     stats: &mut (usize, u64),
+    progress: &mut ProgressReporter,
 ) -> Result<()> {
     let device_path = if rel.is_empty() {
         "/".to_string()
@@ -551,7 +720,16 @@ async fn backup_tree(
         let child_dest = dest.join(&name);
         match info.st_ifmt.as_str() {
             "S_IFDIR" => {
-                Box::pin(backup_tree(afc, &child_rel, &child_dest, args, backup_caches, stats)).await?;
+                Box::pin(backup_tree(
+                    afc,
+                    &child_rel,
+                    &child_dest,
+                    args,
+                    backup_caches,
+                    stats,
+                    progress,
+                ))
+                .await?;
             }
             "S_IFREG" => {
                 let mut file = afc.open(child_device.clone(), AfcFopenMode::RdOnly).await.map_err(|e| {
@@ -571,6 +749,7 @@ async fn backup_tree(
                 stats.0 += 1;
                 stats.1 += data.len() as u64;
                 log::info!("backup: {child_rel} ({} bytes)", data.len());
+                progress.report_file(stats.0, stats.1, &child_rel);
             }
             other => {
                 log::warn!("backup: skipping {child_rel} (unsupported type {other})");
@@ -627,8 +806,23 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
         anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
     })?;
 
+    let mut progress = ProgressReporter::new("backup");
+    progress.scan_start();
+    let mut total = (0usize, 0u64);
+    scan_tree(&mut afc, "", &args, backup_caches, &mut total).await?;
+    progress.scan_done(total.0, total.1);
+
     let mut stats = (0usize, 0u64);
-    let result = backup_tree(&mut afc, "", &staging, &args, backup_caches, &mut stats).await;
+    let result = backup_tree(
+        &mut afc,
+        "",
+        &staging,
+        &args,
+        backup_caches,
+        &mut stats,
+        &mut progress,
+    )
+    .await;
 
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&staging);
@@ -649,6 +843,7 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
         stats.1,
         dest.display()
     );
+    progress.done(stats.0, stats.1);
     Ok(())
 }
 
@@ -658,6 +853,7 @@ async fn restore_tree(
     rel: &str,
     src: &Path,
     stats: &mut (usize, u64),
+    progress: &mut ProgressReporter,
 ) -> Result<()> {
     let device_path = if rel.is_empty() {
         "/".to_string()
@@ -682,7 +878,7 @@ async fn restore_tree(
         let child_device = format!("/{child_rel}");
         let path = entry.path();
         if path.is_dir() {
-            Box::pin(restore_tree(afc, &child_rel, &path, stats)).await?;
+            Box::pin(restore_tree(afc, &child_rel, &path, stats, progress)).await?;
         } else if path.is_file() {
             let mut input = fs::File::open(&path)?;
             let mut data = Vec::new();
@@ -699,6 +895,7 @@ async fn restore_tree(
             stats.0 += 1;
             stats.1 += data.len() as u64;
             log::info!("restore: {child_rel} ({} bytes)", data.len());
+            progress.report_file(stats.0, stats.1, &child_rel);
         }
     }
     Ok(())
@@ -725,9 +922,16 @@ async fn restore_app(args: AppRestoreArgs) -> Result<()> {
         anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
     })?;
 
+    let mut progress = ProgressReporter::new("restore");
+    let mut total = (0usize, 0u64);
+    count_local_tree(&src, &mut total)?;
+    progress.scan_done(total.0, total.1);
+
     if args.clean {
         // Remove everything except excluded top-level entries.
         let entries = afc.list_dir("/").await.map_err(|e| anyhow::anyhow!("failed to list container: {e:?}"))?;
+        progress.emit("clean", 0, 0, None);
+        let mut removed = 0usize;
         for name in entries {
             if name == "." || name == ".." || ALWAYS_EXCLUDED_TOP.contains(&name.as_str()) {
                 continue;
@@ -735,18 +939,22 @@ async fn restore_app(args: AppRestoreArgs) -> Result<()> {
             log::info!("restore: cleaning /{name}");
             if let Err(e) = afc.remove_all(format!("/{name}")).await {
                 log::warn!("restore: failed to clean /{name}: {e:?}");
+            } else {
+                removed += 1;
             }
         }
+        progress.emit("clean", removed, 0, None);
     }
 
     let mut stats = (0usize, 0u64);
-    restore_tree(&mut afc, "", &src, &mut stats).await?;
+    restore_tree(&mut afc, "", &src, &mut stats, &mut progress).await?;
 
     log::info!(
         "SUCCESS: restored {} files ({} bytes) into {resolved}",
         stats.0,
         stats.1
     );
+    progress.done(stats.0, stats.1);
     Ok(())
 }
 
@@ -935,5 +1143,61 @@ mod tests {
     fn no_match_errors() {
         let apps = test_apps();
         assert!(match_installed_bundle_id("com.missing.app", &apps).is_err());
+    }
+
+    #[test]
+    fn progress_event_is_one_json_line() {
+        let line = progress_event(
+            "backup",
+            "copy",
+            12,
+            123,
+            1024,
+            4096,
+            Some("Library/x.db"),
+        );
+        assert!(line.starts_with(PROGRESS_PREFIX));
+        assert!(!line.contains('\n'));
+        let value: serde_json::Value =
+            serde_json::from_str(line.trim_start_matches(PROGRESS_PREFIX)).unwrap();
+        assert_eq!(value["phase"], "backup");
+        assert_eq!(value["stage"], "copy");
+        assert_eq!(value["done_files"], 12);
+        assert_eq!(value["total_files"], 123);
+        assert_eq!(value["done_bytes"], 1024);
+        assert_eq!(value["total_bytes"], 4096);
+        assert_eq!(value["path"], "Library/x.db");
+    }
+
+    #[test]
+    fn progress_event_omits_path_when_absent() {
+        let line = progress_event("backup", "done", 123, 123, 4096, 4096, None);
+        let value: serde_json::Value =
+            serde_json::from_str(line.trim_start_matches(PROGRESS_PREFIX)).unwrap();
+        assert!(value.get("path").is_none());
+    }
+
+    #[test]
+    fn progress_throttles_between_files_but_always_emits_the_last() {
+        assert!(should_emit_progress(1, 100, PROGRESS_INTERVAL));
+        assert!(!should_emit_progress(1, 100, Duration::from_millis(1)));
+        assert!(should_emit_progress(100, 100, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn count_local_tree_counts_files_and_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "plumesign-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"hello").unwrap();
+        fs::write(root.join("sub/b.bin"), vec![0u8; 10]).unwrap();
+
+        let mut stats = (0usize, 0u64);
+        count_local_tree(&root, &mut stats).unwrap();
+        assert_eq!(stats, (2, 15));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
