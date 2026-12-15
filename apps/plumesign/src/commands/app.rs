@@ -143,7 +143,10 @@ pub struct AppBackupArgs {
     #[arg(short = 'o', long = "output", value_name = "DIR")]
     pub output: Option<PathBuf>,
 
-    /// Extra top-level container paths to exclude (repeatable).
+    /// Container-relative paths or globs to exclude (repeatable).
+    /// `*`/`?`/`[...]` match within a path segment, a `**` segment matches
+    /// across segments, and matching a directory excludes its whole subtree
+    /// (e.g. `Library/Caches/com.onevcat.*`).
     /// SystemData and the container metadata plist are always excluded.
     #[arg(long = "exclude", value_name = "PATH")]
     pub exclude: Vec<String>,
@@ -506,10 +509,129 @@ fn is_excluded(
     if !args.include_tmp && top == "tmp" {
         return true;
     }
-    args.exclude.iter().any(|ex| {
-        let ex = ex.trim_start_matches('/').trim_end_matches('/');
-        rel == ex || rel.starts_with(&format!("{ex}/"))
-    })
+    args.exclude.iter().any(|ex| exclude_matches(rel, ex))
+}
+
+/// Whether the caller-supplied `--exclude` pattern `pattern` excludes the
+/// container-relative path `rel`.
+///
+/// Patterns are matched per path segment: `*` and `?` and `[...]` character
+/// classes (with ranges and `!`/`^` negation, `\` escapes the next character)
+/// never cross a `/`, while a segment that is exactly `**` matches zero or
+/// more whole segments. Empty segments are ignored, so leading/trailing
+/// slashes do not matter. A pattern that matches `rel` itself or any of its
+/// ancestor directories excludes the path, which prunes whole subtrees; a
+/// pattern without metacharacters therefore behaves exactly like the plain
+/// path-prefix matching used before.
+fn exclude_matches(rel: &str, pattern: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+    let rel_segs: Vec<&str> = rel.split('/').collect();
+    (1..=rel_segs.len()).any(|end| path_match(&pat_segs, &rel_segs[..end]))
+}
+
+/// Matches pattern segments against path segments; a `**` segment consumes
+/// zero or more whole path segments.
+fn path_match(pattern: &[&str], path: &[&str]) -> bool {
+    if pattern.is_empty() {
+        return path.is_empty();
+    }
+    if pattern[0] == "**" {
+        if pattern.len() == 1 {
+            return true;
+        }
+        return (0..=path.len()).any(|n| path_match(&pattern[1..], &path[n..]));
+    }
+    if path.is_empty() {
+        return false;
+    }
+    segment_match(pattern[0], path[0]) && path_match(&pattern[1..], &path[1..])
+}
+
+/// Matches one glob segment (`*`, `?`, `[...]` classes, `\` escapes) against
+/// one path segment. An unterminated `[` is treated as a literal `[`, so
+/// plain names containing brackets keep matching themselves.
+fn segment_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    segment_match_inner(&pat, &text)
+}
+
+fn segment_match_inner(pat: &[char], text: &[char]) -> bool {
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    match pat[0] {
+        '*' => {
+            let mut rest = &pat[1..];
+            while rest.first() == Some(&'*') {
+                rest = &rest[1..];
+            }
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=text.len()).any(|n| segment_match_inner(rest, &text[n..]))
+        }
+        '?' => !text.is_empty() && segment_match_inner(&pat[1..], &text[1..]),
+        '[' => {
+            if text.is_empty() {
+                return false;
+            }
+            match class_match(&pat[1..], text[0]) {
+                Some((matched, consumed)) => {
+                    matched && segment_match_inner(&pat[1 + consumed..], &text[1..])
+                }
+                None => text[0] == '[' && segment_match_inner(&pat[1..], &text[1..]),
+            }
+        }
+        '\\' if pat.len() >= 2 => {
+            !text.is_empty() && text[0] == pat[1] && segment_match_inner(&pat[2..], &text[1..])
+        }
+        c => !text.is_empty() && text[0] == c && segment_match_inner(&pat[1..], &text[1..]),
+    }
+}
+
+/// Tests `ch` against a `[...]` character class body (the characters after
+/// `[`). On success returns whether `ch` is a member and how many characters
+/// the class occupies up to and including the closing `]`; returns `None`
+/// when the class is unterminated. A `]` in first position is a literal
+/// member, ranges look like `a-z`, and a trailing `-` is literal.
+fn class_match(chars: &[char], ch: char) -> Option<(bool, usize)> {
+    let mut i = 0;
+    let negate = matches!(chars.first(), Some('!') | Some('^'));
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ']' && !first {
+            return Some((matched != negate, i + 1));
+        }
+        first = false;
+        if c == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == ch {
+                matched = true;
+            }
+            i += 2;
+            continue;
+        }
+        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+            if c <= ch && ch <= chars[i + 2] {
+                matched = true;
+            }
+            i += 3;
+            continue;
+        }
+        if c == ch {
+            matched = true;
+        }
+        i += 1;
+    }
+    None
 }
 
 // MARK: - Progress reporting
@@ -1199,5 +1321,110 @@ mod tests {
         assert_eq!(stats, (2, 15));
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn backup_args(exclude: &[&str]) -> AppBackupArgs {
+        AppBackupArgs {
+            target: RsdTarget {
+                ip: "127.0.0.1".to_string(),
+                port: 1080,
+                udid: None,
+                pairing_file: None,
+            },
+            bundle_identifier: "com.example.app".to_string(),
+            output: None,
+            exclude: exclude.iter().map(|s| s.to_string()).collect(),
+            include_caches: false,
+            exclude_caches: false,
+            include_tmp: false,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn segment_match_supports_star_question_classes_and_escapes() {
+        assert!(segment_match("*", ""));
+        assert!(segment_match("a*c", "abbbc"));
+        assert!(segment_match("com.onevcat.*", "com.onevcat.Kingfisher.ImageCache.default"));
+        assert!(!segment_match("com.onevcat.*", "com.google.foo"));
+        assert!(segment_match("com.apple.dyl?", "com.apple.dyld"));
+        assert!(!segment_match("com.apple.dyl?", "com.apple.dyl"));
+        assert!(segment_match("[0-9]", "5"));
+        assert!(!segment_match("[0-9]", "a"));
+        assert!(segment_match("[!0-9]", "a"));
+        assert!(!segment_match("[!0-9]", "5"));
+        assert!(segment_match("[^0-9]", "a"));
+        assert!(segment_match("[]a]", "]"));
+        assert!(segment_match("[a-]", "-"));
+        assert!(segment_match("\\*", "*"));
+        assert!(!segment_match("\\*", "x"));
+        // An unterminated '[' stays literal, as do plain names.
+        assert!(segment_match("[ab", "[ab"));
+        assert!(segment_match("SplashBoard", "SplashBoard"));
+        assert!(!segment_match("SplashBoard", "SplashBoard2"));
+    }
+
+    #[test]
+    fn exclude_glob_matching_a_directory_prunes_its_subtree() {
+        // Plain paths keep the previous exact-or-subtree semantics.
+        assert!(exclude_matches(
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default/abc123",
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default"
+        ));
+        assert!(!exclude_matches(
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default2/abc123",
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default"
+        ));
+        // Segment wildcards match the directory, pruning everything below.
+        assert!(exclude_matches(
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default/abc123",
+            "Library/Caches/com.onevcat.*"
+        ));
+        assert!(exclude_matches(
+            "Library/Caches/com.apple.dyld/BilibiliLive.dyld4",
+            "Library/Caches/*"
+        ));
+        assert!(!exclude_matches(
+            "Library/Caches/com.etan.tv.BilibiliLive.8245MZ34WA/Cache.db",
+            "Library/Caches/com.onevcat.*"
+        ));
+        // Leading/trailing slashes are ignored.
+        assert!(exclude_matches("Library/SplashBoard/x.ktx", "/Library/SplashBoard/"));
+        assert!(!exclude_matches("Library/SplashBoard/x.ktx", ""));
+    }
+
+    #[test]
+    fn exclude_glob_double_star_crosses_segments() {
+        assert!(exclude_matches("Library/Caches/a/b/Cache.db", "**/Cache.db"));
+        assert!(exclude_matches("Cache.db", "**/Cache.db"));
+        assert!(exclude_matches("Library/Caches", "Library/**/Caches"));
+        assert!(exclude_matches("Library/a/b/Cache.db", "Library/**/Cache.db"));
+        assert!(!exclude_matches("Library/Caches/a/Cache.db-shm", "**/Cache.db"));
+        assert!(!exclude_matches("Library/Caches/a/b.bin", "Library/**/Cache.db"));
+    }
+
+    #[test]
+    fn is_excluded_honours_the_caller_glob_blacklist() {
+        let args = backup_args(&["Library/Caches/com.onevcat.*", "Library/SplashBoard"]);
+        assert!(is_excluded(
+            "Library/Caches/com.onevcat.Kingfisher.ImageCache.default/abc123",
+            &args,
+            true
+        ));
+        assert!(is_excluded("Library/SplashBoard/Snapshots/x.ktx", &args, true));
+        assert!(!is_excluded(
+            "Library/Caches/com.etan.tv.BilibiliLive.8245MZ34WA/Cache.db",
+            &args,
+            true
+        ));
+        // The platform caches switch still wins when caches are off.
+        assert!(is_excluded(
+            "Library/Caches/com.etan.tv.BilibiliLive.8245MZ34WA/Cache.db",
+            &args,
+            false
+        ));
+        // System paths stay excluded regardless of the blacklist.
+        assert!(is_excluded("SystemData/foo", &args, true));
+        assert!(!is_excluded("Documents/keep.txt", &args, true));
     }
 }
