@@ -303,7 +303,8 @@ async fn enable_jit(args: EnableJitArgs) -> Result<()> {
         ));
     }
 
-    let bundle_identifier = args.bundle_identifier;
+    let bundle_identifier =
+        resolve_installed_bundle_id(&mut provider, &mut handshake, &args.bundle_identifier).await?;
 
     // Launch the app via DVT process control (Instruments remote server over
     // RSD).
@@ -503,9 +504,10 @@ fn default_backup_dir(udid: &str, bundle_id: &str) -> PathBuf {
 
 async fn uninstall_app(args: AppUninstallArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
+    let bundle_id =
+        resolve_installed_bundle_id(&mut handle, &mut handshake, &args.bundle_identifier).await?;
     let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
 
-    let bundle_id = args.bundle_identifier;
     log::info!("Uninstalling {bundle_id} from the device");
     ip.uninstall(bundle_id.clone(), None).await.map_err(|e| {
         anyhow::anyhow!("failed to uninstall {bundle_id}: {e:?}")
@@ -962,11 +964,11 @@ async fn list_apps(args: AppListArgs) -> Result<()> {
 /// when it is installed, so a caller that already passes the installed one
 /// (atvloadly records it after installing) is unaffected.
 async fn resolve_installed_bundle_id(
-    handle: &mut AdapterHandle,
+    provider: &mut impl idevice::provider::RsdProvider,
     handshake: &mut RsdHandshake,
     requested: &str,
 ) -> Result<String> {
-    let mut ip = InstallationProxyClient::connect_rsd(handle, handshake)
+    let mut ip = InstallationProxyClient::connect_rsd(provider, handshake)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to the installation proxy to look up '{requested}': {e:?}")
