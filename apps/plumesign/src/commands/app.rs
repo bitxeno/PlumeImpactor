@@ -22,6 +22,7 @@ use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocke
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use plist::{Dictionary, Value};
+use tokio::io::AsyncReadExt;
 
 use crate::get_data_path;
 
@@ -721,6 +722,19 @@ impl ProgressReporter {
         self.emit("scan", 0, 0, None);
     }
 
+    /// report_scan records how much of the tree the pre-walk has counted so
+    /// far. The totals are not known yet, so it only reports the running
+    /// counters, throttled so a deep tree does not flood the pipe.
+    fn report_scan(&mut self, done_files: usize, done_bytes: u64, path: &str) {
+        let elapsed = self
+            .last_emit
+            .map(|t| t.elapsed())
+            .unwrap_or(PROGRESS_INTERVAL);
+        if elapsed >= PROGRESS_INTERVAL {
+            self.emit("scan", done_files, done_bytes, Some(path));
+        }
+    }
+
     /// report_file records one copied file, throttled except for the last one.
     fn report_file(&mut self, done_files: usize, done_bytes: u64, path: &str) {
         let elapsed = self
@@ -737,25 +751,45 @@ impl ProgressReporter {
     }
 }
 
-/// Counts the files and bytes a backup would copy without reading any file.
-/// Mirrors backup_tree's traversal and exclusion rules so the totals match.
+/// What one pre-walk entry is: a directory to create or a regular file to copy
+/// with the size the device reported.
+enum TreeEntryKind {
+    Dir,
+    File { size: u64 },
+}
+
+/// One node the pre-walk found in the container. The backup copies exactly
+/// these entries, so the device tree is walked only once: listing a directory
+/// returns names without their type or size, so every entry needs its own
+/// metadata round trip and a second walk would pay for all of them again.
+struct TreeEntry {
+    /// Path relative to the container root, with '/' separators.
+    rel: String,
+    kind: TreeEntryKind,
+}
+
+/// Counts the files and bytes a backup would copy without reading any file and
+/// records every entry the backup then copies. The exclusion rules decide what
+/// is left out, so the manifest and the totals always agree.
 async fn scan_tree(
     afc: &mut AfcClient,
     rel: &str,
     args: &AppBackupArgs,
     backup_caches: bool,
     stats: &mut (usize, u64),
+    manifest: &mut Vec<TreeEntry>,
+    progress: &mut ProgressReporter,
 ) -> Result<()> {
     let device_path = if rel.is_empty() {
         "/".to_string()
     } else {
         format!("/{rel}")
     };
-    let entries = afc.list_dir(device_path.clone()).await.map_err(|e| {
+    let names = afc.list_dir(device_path.clone()).await.map_err(|e| {
         anyhow::anyhow!("failed to list {device_path}: {e:?}")
     })?;
 
-    for name in entries {
+    for name in names {
         if name == "." || name == ".." {
             continue;
         }
@@ -765,6 +799,7 @@ async fn scan_tree(
             format!("{rel}/{name}")
         };
         if is_excluded(&child_rel, args, backup_caches) {
+            log::debug!("backup: skipping excluded {child_rel}");
             continue;
         }
         let child_device = format!("/{child_rel}");
@@ -773,13 +808,34 @@ async fn scan_tree(
         })?;
         match info.st_ifmt.as_str() {
             "S_IFDIR" => {
-                Box::pin(scan_tree(afc, &child_rel, args, backup_caches, stats)).await?;
+                manifest.push(TreeEntry {
+                    rel: child_rel.clone(),
+                    kind: TreeEntryKind::Dir,
+                });
+                Box::pin(scan_tree(
+                    afc,
+                    &child_rel,
+                    args,
+                    backup_caches,
+                    stats,
+                    manifest,
+                    progress,
+                ))
+                .await?;
             }
             "S_IFREG" => {
+                let size = info.size as u64;
+                manifest.push(TreeEntry {
+                    rel: child_rel.clone(),
+                    kind: TreeEntryKind::File { size },
+                });
                 stats.0 += 1;
-                stats.1 += info.size as u64;
+                stats.1 += size;
+                progress.report_scan(stats.0, stats.1, &child_rel);
             }
-            _ => {}
+            other => {
+                log::warn!("backup: skipping {child_rel} (unsupported type {other})");
+            }
         }
     }
     Ok(())
@@ -801,80 +857,49 @@ fn count_local_tree(dir: &Path, stats: &mut (usize, u64)) -> Result<()> {
     Ok(())
 }
 
-/// Recursively download a device AFC directory tree into `dest`.
-/// `rel` is the path relative to the container root; device paths start at '/'.
-async fn backup_tree(
+/// Copies the entries the pre-walk recorded into `dest`, creating the
+/// directories and downloading the files. The manifest already holds the type
+/// and size of every entry, so this pass needs no metadata round trips.
+async fn backup_manifest(
     afc: &mut AfcClient,
-    rel: &str,
+    manifest: &[TreeEntry],
     dest: &Path,
-    args: &AppBackupArgs,
-    backup_caches: bool,
     stats: &mut (usize, u64),
     progress: &mut ProgressReporter,
 ) -> Result<()> {
-    let device_path = if rel.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{rel}")
-    };
-    let entries = afc.list_dir(device_path.clone()).await.map_err(|e| {
-        anyhow::anyhow!("failed to list {device_path}: {e:?}")
-    })?;
-
     fs::create_dir_all(dest)?;
-    for name in entries {
-        if name == "." || name == ".." {
-            continue;
-        }
-        let child_rel = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        if is_excluded(&child_rel, args, backup_caches) {
-            log::debug!("backup: skipping excluded {child_rel}");
-            continue;
-        }
-        let child_device = format!("/{child_rel}");
-        let info = afc.get_file_info(child_device.clone()).await.map_err(|e| {
-            anyhow::anyhow!("failed to get file info for {child_device}: {e:?}")
-        })?;
-        let child_dest = dest.join(&name);
-        match info.st_ifmt.as_str() {
-            "S_IFDIR" => {
-                Box::pin(backup_tree(
-                    afc,
-                    &child_rel,
-                    &child_dest,
-                    args,
-                    backup_caches,
-                    stats,
-                    progress,
-                ))
-                .await?;
+    for entry in manifest {
+        let target = dest.join(&entry.rel);
+        match entry.kind {
+            TreeEntryKind::Dir => {
+                fs::create_dir_all(&target)?;
             }
-            "S_IFREG" => {
-                let mut file = afc.open(child_device.clone(), AfcFopenMode::RdOnly).await.map_err(|e| {
-                    anyhow::anyhow!("failed to open {child_device}: {e:?}")
+            TreeEntryKind::File { size } => {
+                let device_path = format!("/{}", entry.rel);
+                let mut file = afc.open(device_path.clone(), AfcFopenMode::RdOnly).await.map_err(|e| {
+                    anyhow::anyhow!("failed to open {device_path}: {e:?}")
                 })?;
-                let data = file.read_entire().await.map_err(|e| {
-                    anyhow::anyhow!("failed to read {child_device}: {e:?}")
-                })?;
+                // The size is already known, so read that many bytes: read_entire
+                // would ask the device for the file size again. take bounds the
+                // read in case the file changed since the scan.
+                let mut data = Vec::with_capacity(size as usize);
+                (&mut file)
+                    .take(size)
+                    .read_to_end(&mut data)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to read {device_path}: {e:?}"))?;
                 file.close().await.map_err(|e| {
-                    anyhow::anyhow!("failed to close {child_device}: {e:?}")
+                    anyhow::anyhow!("failed to close {device_path}: {e:?}")
                 })?;
-                if let Some(parent) = child_dest.parent() {
+                if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let mut out = fs::File::create(&child_dest)?;
+                let mut out = fs::File::create(&target)?;
                 out.write_all(&data)?;
                 stats.0 += 1;
                 stats.1 += data.len() as u64;
-                log::info!("backup: {child_rel} ({} bytes)", data.len());
-                progress.report_file(stats.0, stats.1, &child_rel);
-            }
-            other => {
-                log::warn!("backup: skipping {child_rel} (unsupported type {other})");
+                log::info!("backup: {} ({} bytes)", entry.rel, data.len());
+                progress.report_file(stats.0, stats.1, &entry.rel);
             }
         }
     }
@@ -931,20 +956,21 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
     let mut progress = ProgressReporter::new("backup");
     progress.scan_start();
     let mut total = (0usize, 0u64);
-    scan_tree(&mut afc, "", &args, backup_caches, &mut total).await?;
+    let mut manifest = Vec::new();
+    scan_tree(
+        &mut afc,
+        "",
+        &args,
+        backup_caches,
+        &mut total,
+        &mut manifest,
+        &mut progress,
+    )
+    .await?;
     progress.scan_done(total.0, total.1);
 
     let mut stats = (0usize, 0u64);
-    let result = backup_tree(
-        &mut afc,
-        "",
-        &staging,
-        &args,
-        backup_caches,
-        &mut stats,
-        &mut progress,
-    )
-    .await;
+    let result = backup_manifest(&mut afc, &manifest, &staging, &mut stats, &mut progress).await;
 
     if let Err(e) = result {
         let _ = fs::remove_dir_all(&staging);
@@ -1304,6 +1330,20 @@ mod tests {
         assert!(should_emit_progress(1, 100, PROGRESS_INTERVAL));
         assert!(!should_emit_progress(1, 100, Duration::from_millis(1)));
         assert!(should_emit_progress(100, 100, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn report_scan_throttles_between_entries() {
+        let mut progress = ProgressReporter::new("backup");
+        // No previous emit, so the first call always reports.
+        progress.report_scan(1, 10, "a.txt");
+        let last_emit = progress.last_emit;
+        // A second call right after is throttled away.
+        progress.report_scan(2, 20, "b.txt");
+        assert_eq!(progress.last_emit, last_emit);
+        // The totals stay unknown until the pre-walk finishes.
+        assert_eq!(progress.total_files, 0);
+        assert_eq!(progress.total_bytes, 0);
     }
 
     #[test]

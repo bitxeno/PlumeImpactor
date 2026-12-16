@@ -35,7 +35,7 @@ strip = "symbols"           # See split-debuginfo - allows us to drop the size b
 incremental = true          # Improves re-compile times
 
 [workspace.dependencies]
-tokio = { version = "1.43", features = ["rt-multi-thread"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "io-util"] }
 # Application
 idevice = { git = "https://github.com/bitxeno/idevice", branch = "develop", features = [
     "full",
