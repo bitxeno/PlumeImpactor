@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fs,
     io::{Read, Write},
     net::IpAddr,
@@ -44,6 +43,36 @@ pub enum AppCommands {
     Backup(AppBackupArgs),
     /// Restore a previously saved data container back to the device
     Restore(AppRestoreArgs),
+    /// List the bundle identifiers of the apps installed on the device
+    List(AppListArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    arg_required_else_help = true,
+    about = "List the bundle identifiers of the apps installed on the device"
+)]
+pub struct AppListArgs {
+    /// Device IP address
+    #[arg(short = 'i', long = "ip", value_name = "IP")]
+    pub ip: String,
+
+    /// Device pairing service port
+    #[arg(short = 'p', long = "port", value_name = "PORT")]
+    pub port: u16,
+
+    /// Device UDID (resolves the pairing file from the default pairing_files directory)
+    #[arg(long, value_name = "UDID")]
+    pub udid: Option<String>,
+
+    /// Path to the pairing file
+    #[arg(
+        short = 'f',
+        long = "file",
+        visible_alias = "pairing-file",
+        value_name = "PAIRING_FILE"
+    )]
+    pub pairing_file: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -199,6 +228,7 @@ pub async fn execute(args: AppArgs) -> Result<()> {
         AppCommands::Uninstall(args) => uninstall_app(args).await,
         AppCommands::Backup(args) => backup_app(args).await,
         AppCommands::Restore(args) => restore_app(args).await,
+        AppCommands::List(args) => list_apps(args).await,
     }
 }
 
@@ -273,11 +303,7 @@ async fn enable_jit(args: EnableJitArgs) -> Result<()> {
         ));
     }
 
-    // Resolve the bundle identifier against installed apps. Signing appends
-    // ".<team_id>" to the original identifier, so launching with the original
-    // ID misses; fall back to prefix matching in that case.
-    let bundle_identifier =
-        resolve_bundle_identifier(&mut provider, &mut handshake, &args.bundle_identifier).await?;
+    let bundle_identifier = args.bundle_identifier;
 
     // Launch the app via DVT process control (Instruments remote server over
     // RSD).
@@ -478,14 +504,13 @@ fn default_backup_dir(udid: &str, bundle_id: &str) -> PathBuf {
 async fn uninstall_app(args: AppUninstallArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
     let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
-    let apps = ip.get_apps(Some("User"), None).await?;
-    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
 
-    log::info!("Uninstalling {resolved} from the device");
-    ip.uninstall(resolved.clone(), None).await.map_err(|e| {
-        anyhow::anyhow!("failed to uninstall {resolved}: {e:?}")
+    let bundle_id = args.bundle_identifier;
+    log::info!("Uninstalling {bundle_id} from the device");
+    ip.uninstall(bundle_id.clone(), None).await.map_err(|e| {
+        anyhow::anyhow!("failed to uninstall {bundle_id}: {e:?}")
     })?;
-    log::info!("SUCCESS: uninstalled {resolved}");
+    log::info!("SUCCESS: uninstalled {bundle_id}");
     Ok(())
 }
 
@@ -906,12 +931,33 @@ async fn backup_manifest(
     Ok(())
 }
 
+/// Lists the bundle identifiers of the installed user apps. Backup, restore and
+/// uninstall take the identifier the caller gives them, so this is how a user
+/// finds the identifier the device actually has (signing may have appended a
+/// team suffix to the one from the IPA).
+async fn list_apps(args: AppListArgs) -> Result<()> {
+    let target = RsdTarget {
+        ip: args.ip,
+        port: args.port,
+        udid: args.udid,
+        pairing_file: args.pairing_file,
+    };
+    let (mut handle, mut handshake, _host) = open_rsd_tunnel(&target).await?;
+    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
+    let apps = ip.get_apps(Some("User"), None).await?;
+
+    let mut identifiers: Vec<&String> = apps.keys().collect();
+    identifiers.sort();
+    for identifier in identifiers {
+        println!("{identifier}");
+    }
+    Ok(())
+}
+
 async fn backup_app(args: AppBackupArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
     let (udid, is_tvos) = device_info(&mut handle, &mut handshake).await?;
-    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
-    let apps = ip.get_apps(Some("User"), None).await?;
-    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
+    let resolved = args.bundle_identifier.clone();
 
     // Caches hold real data on tvOS but are disposable on iOS by default.
     let backup_caches = if args.include_caches {
@@ -1052,9 +1098,7 @@ async fn restore_tree(
 async fn restore_app(args: AppRestoreArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
     let (udid, _is_tvos) = device_info(&mut handle, &mut handshake).await?;
-    let mut ip = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake).await?;
-    let apps = ip.get_apps(Some("User"), None).await?;
-    let resolved = match_installed_bundle_id(&args.bundle_identifier, &apps)?;
+    let resolved = args.bundle_identifier;
 
     let src = args.input.clone().unwrap_or_else(|| default_backup_dir(&udid, &resolved));
     if !src.is_dir() {
@@ -1104,68 +1148,6 @@ async fn restore_app(args: AppRestoreArgs) -> Result<()> {
     );
     progress.done(stats.0, stats.1);
     Ok(())
-}
-
-async fn resolve_bundle_identifier(
-    provider: &mut impl idevice::provider::RsdProvider,
-    handshake: &mut idevice::rsd::RsdHandshake,
-    requested: &str,
-) -> Result<String> {
-    let mut proxy = match idevice::installation_proxy::InstallationProxyClient::connect_rsd(
-        provider, handshake,
-    )
-    .await
-    {
-        Ok(proxy) => proxy,
-        Err(e) => {
-            log::warn!("Failed to connect installation proxy ({e:?}); using '{requested}' as-is");
-            return Ok(requested.to_string());
-        }
-    };
-    let apps = match proxy.get_apps(Some("User"), None).await {
-        Ok(apps) => apps,
-        Err(e) => {
-            log::warn!("Failed to list installed apps ({e:?}); using '{requested}' as-is");
-            return Ok(requested.to_string());
-        }
-    };
-    match_installed_bundle_id(requested, &apps)
-}
-
-fn match_installed_bundle_id(
-    requested: &str,
-    apps: &HashMap<String, plist::Value>,
-) -> Result<String> {
-    if apps.contains_key(requested) {
-        return Ok(requested.to_string());
-    }
-    // Signing rewrites the identifier to "{clean_id}.{team_id}", so an
-    // installed ID either equals the request or extends it past a '.'.
-    let prefix = format!("{requested}.");
-    let mut candidates: Vec<&String> = apps.keys().filter(|id| id.starts_with(&prefix)).collect();
-    candidates.sort();
-    match candidates.len() {
-        0 => Err(anyhow::anyhow!(
-            "app '{requested}' is not installed (no installed user app ID equals it or starts with '{prefix}')"
-        )),
-        1 => {
-            let matched = candidates[0].clone();
-            log::info!("Resolved bundle identifier '{requested}' to installed app '{matched}'");
-            Ok(matched)
-        }
-        _ => {
-            let matched = candidates[0].clone();
-            log::info!(
-                "Bundle identifier '{requested}' matches multiple installed apps ({}); using first match '{matched}'",
-                candidates
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            Ok(matched)
-        }
-    }
 }
 
 fn parse_pid(value: &Option<Value>) -> Option<u64> {
@@ -1236,62 +1218,6 @@ fn extract_ns_error_message(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_apps() -> HashMap<String, plist::Value> {
-        [
-            "com.etan.tv.BilibiliLive.A1B2C3D4E5",
-            "com.example.other",
-            "com.example.other2.X",
-        ]
-        .into_iter()
-        .map(|id| (id.to_string(), plist::Value::Dictionary(Dictionary::new())))
-        .collect()
-    }
-
-    #[test]
-    fn exact_match_wins() {
-        let apps = test_apps();
-        assert_eq!(
-            match_installed_bundle_id("com.example.other", &apps).unwrap(),
-            "com.example.other"
-        );
-    }
-
-    #[test]
-    fn prefix_match_resolves_suffixed_id() {
-        let apps = test_apps();
-        assert_eq!(
-            match_installed_bundle_id("com.etan.tv.BilibiliLive", &apps).unwrap(),
-            "com.etan.tv.BilibiliLive.A1B2C3D4E5"
-        );
-    }
-
-    #[test]
-    fn prefix_requires_dot_boundary() {
-        let apps = test_apps();
-        // Without the '.' boundary, "com.exampl" would prefix-match everything.
-        assert!(match_installed_bundle_id("com.exampl", &apps).is_err());
-        // With the boundary, the team-ID suffix still resolves.
-        assert_eq!(
-            match_installed_bundle_id("com.example.other2", &apps).unwrap(),
-            "com.example.other2.X"
-        );
-    }
-
-    #[test]
-    fn multiple_candidates_use_first_sorted() {
-        let apps = test_apps();
-        assert_eq!(
-            match_installed_bundle_id("com.example", &apps).unwrap(),
-            "com.example.other"
-        );
-    }
-
-    #[test]
-    fn no_match_errors() {
-        let apps = test_apps();
-        assert!(match_installed_bundle_id("com.missing.app", &apps).is_err());
-    }
 
     #[test]
     fn progress_event_is_one_json_line() {
