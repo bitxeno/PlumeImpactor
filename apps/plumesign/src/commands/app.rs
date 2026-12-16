@@ -954,10 +954,99 @@ async fn list_apps(args: AppListArgs) -> Result<()> {
     Ok(())
 }
 
+/// Resolves the bundle identifier of an installed app before its container is
+/// opened. Signing appends ".<team_id>" to the identifier unless the caller
+/// pinned one, so an identifier taken from the IPA or from an older record can
+/// lack the suffix the device knows: an installed identifier either equals the
+/// requested one or extends it past a '.'. The requested identifier is kept
+/// when it is installed, so a caller that already passes the installed one
+/// (atvloadly records it after installing) is unaffected.
+async fn resolve_installed_bundle_id(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    requested: &str,
+) -> Result<String> {
+    let mut ip = InstallationProxyClient::connect_rsd(handle, handshake)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("failed to connect to the installation proxy to look up '{requested}': {e:?}")
+        })?;
+    let apps = ip.get_apps(Some("User"), None).await.map_err(|e| {
+        anyhow::anyhow!("failed to list the installed apps to look up '{requested}': {e:?}")
+    })?;
+
+    match pick_installed_identifier(requested, apps.keys().map(|s| s.as_str())) {
+        InstalledMatch::Exact(id) => Ok(id.to_string()),
+        InstalledMatch::TeamSuffix(id) => {
+            log::info!("Resolved bundle identifier '{requested}' to installed app '{id}'");
+            Ok(id.to_string())
+        }
+        InstalledMatch::Missing => Err(anyhow::anyhow!(
+            "app '{requested}' is not installed (no installed user app ID equals it or starts with '{requested}.'); list the installed IDs with 'plumesign app list'"
+        )),
+        InstalledMatch::Ambiguous(candidates) => Err(anyhow::anyhow!(
+            "'{requested}' matches several installed apps ({}); pass the full bundle identifier",
+            candidates.join(", ")
+        )),
+    }
+}
+
+/// How a requested bundle identifier relates to the installed ones.
+enum InstalledMatch<'a> {
+    /// The device has an app under exactly this identifier.
+    Exact(&'a str),
+    /// Exactly one installed app extends the identifier past a '.', which is
+    /// what signing appends when it suffixes the identifier with the team ID.
+    TeamSuffix(&'a str),
+    /// No installed app equals or extends the identifier.
+    Missing,
+    /// Several installed apps extend it, so the intended one is unknown.
+    Ambiguous(Vec<&'a str>),
+}
+
+/// Matches a requested bundle identifier against the installed ones.
+fn pick_installed_identifier<'a>(
+    requested: &str,
+    installed: impl Iterator<Item = &'a str>,
+) -> InstalledMatch<'a> {
+    let mut extended = Vec::new();
+    for id in installed {
+        if id == requested {
+            return InstalledMatch::Exact(id);
+        }
+        if id
+            .strip_prefix(requested)
+            .is_some_and(|rest| rest.starts_with('.'))
+        {
+            extended.push(id);
+        }
+    }
+    extended.sort_unstable();
+    match extended.len() {
+        0 => InstalledMatch::Missing,
+        1 => InstalledMatch::TeamSuffix(extended[0]),
+        _ => InstalledMatch::Ambiguous(extended),
+    }
+}
+
+/// Opens an app's data container over house_arrest for an already resolved
+/// bundle identifier.
+async fn vend_app_container(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    bundle_id: &str,
+) -> Result<AfcClient> {
+    let ha = HouseArrestClient::connect_rsd(handle, handshake).await?;
+    ha.vend_container(bundle_id.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to access container of {bundle_id}: {e:?}"))
+}
+
 async fn backup_app(args: AppBackupArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
     let (udid, is_tvos) = device_info(&mut handle, &mut handshake).await?;
-    let resolved = args.bundle_identifier.clone();
+    let resolved =
+        resolve_installed_bundle_id(&mut handle, &mut handshake, &args.bundle_identifier).await?;
 
     // Caches hold real data on tvOS but are disposable on iOS by default.
     let backup_caches = if args.include_caches {
@@ -994,10 +1083,7 @@ async fn backup_app(args: AppBackupArgs) -> Result<()> {
     log::warn!(
         "App Group containers shared with widgets/extensions are not accessible via house_arrest and are NOT included in this backup"
     );
-    let ha = HouseArrestClient::connect_rsd(&mut handle, &mut handshake).await?;
-    let mut afc = ha.vend_container(resolved.clone()).await.map_err(|e| {
-        anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
-    })?;
+    let mut afc = vend_app_container(&mut handle, &mut handshake, &resolved).await?;
 
     let mut progress = ProgressReporter::new("backup");
     progress.scan_start();
@@ -1098,7 +1184,8 @@ async fn restore_tree(
 async fn restore_app(args: AppRestoreArgs) -> Result<()> {
     let (mut handle, mut handshake, _host) = open_rsd_tunnel(&args.target).await?;
     let (udid, _is_tvos) = device_info(&mut handle, &mut handshake).await?;
-    let resolved = args.bundle_identifier;
+    let resolved =
+        resolve_installed_bundle_id(&mut handle, &mut handshake, &args.bundle_identifier).await?;
 
     let src = args.input.clone().unwrap_or_else(|| default_backup_dir(&udid, &resolved));
     if !src.is_dir() {
@@ -1109,10 +1196,7 @@ async fn restore_app(args: AppRestoreArgs) -> Result<()> {
     }
 
     log::info!("Restoring {resolved} from {}", src.display());
-    let ha = HouseArrestClient::connect_rsd(&mut handle, &mut handshake).await?;
-    let mut afc = ha.vend_container(resolved.clone()).await.map_err(|e| {
-        anyhow::anyhow!("failed to access container of {resolved}: {e:?}")
-    })?;
+    let mut afc = vend_app_container(&mut handle, &mut handshake, &resolved).await?;
 
     let mut progress = ProgressReporter::new("restore");
     let mut total = (0usize, 0u64);
@@ -1218,6 +1302,48 @@ fn extract_ns_error_message(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches(requested: &str, ids: &[&str]) -> String {
+        match pick_installed_identifier(requested, ids.iter().copied()) {
+            InstalledMatch::Exact(id) => format!("exact:{id}"),
+            InstalledMatch::TeamSuffix(id) => format!("suffix:{id}"),
+            InstalledMatch::Missing => "missing".to_string(),
+            InstalledMatch::Ambiguous(ids) => format!("ambiguous:{}", ids.join(",")),
+        }
+    }
+
+    #[test]
+    fn installed_match_keeps_an_exact_identifier() {
+        assert_eq!(
+            matches("com.example.app", &["com.example.app", "com.example.app.A1B2"]),
+            "exact:com.example.app"
+        );
+    }
+
+    #[test]
+    fn installed_match_adds_the_missing_team_suffix() {
+        assert_eq!(
+            matches("com.example.app", &["com.example.app.A1B2"]),
+            "suffix:com.example.app.A1B2"
+        );
+    }
+
+    #[test]
+    fn installed_match_needs_the_dot_boundary() {
+        // "com.example.ap" must not match "com.example.app.A1B2".
+        assert_eq!(
+            matches("com.example.ap", &["com.example.app.A1B2"]),
+            "missing"
+        );
+    }
+
+    #[test]
+    fn installed_match_reports_an_ambiguous_suffix() {
+        assert_eq!(
+            matches("com.example.app", &["com.example.app.B", "com.example.app.A"]),
+            "ambiguous:com.example.app.A,com.example.app.B"
+        );
+    }
 
     #[test]
     fn progress_event_is_one_json_line() {
