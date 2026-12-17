@@ -81,6 +81,10 @@ impl DeveloperSession {
         Ok(device)
     }
 
+    /// Returns the team's registration of the device, registering it when
+    /// missing. A tvOS device that Apple recorded under another device class
+    /// is an error: Apple leaves it out of tvOS provisioning profiles, so the
+    /// device would reject the signed app at install time.
     pub async fn qh_ensure_device(
         &self,
         team_id: &String,
@@ -88,15 +92,32 @@ impl DeveloperSession {
         device_udid: &String,
         device_type: Option<DeviceType>,
     ) -> Result<Device, Error> {
-        if let Some(device) = self.qh_get_device(team_id, device_udid).await? {
-            Ok(device)
-        } else {
-            let response = self
-                .qh_add_device(team_id, device_name, device_udid, device_type)
-                .await?;
-            Ok(response.device)
-        }
+        let device = match self.qh_get_device(team_id, device_udid).await? {
+            Some(device) => device,
+            None => {
+                self.qh_add_device(team_id, device_name, device_udid, device_type)
+                    .await?
+                    .device
+            }
+        };
+        check_device_class(&device, device_type)?;
+        Ok(device)
     }
+}
+
+/// Fails when a device expected to be tvOS is registered under another device
+/// class.
+fn check_device_class(device: &Device, device_type: Option<DeviceType>) -> Result<(), Error> {
+    if device_type == Some(DeviceType::Tvos)
+        && DeviceType::from_string(&device.device_class) != DeviceType::Tvos
+    {
+        return Err(Error::DeviceClassMismatch {
+            name: device.name.clone(),
+            udid: device.device_number.clone(),
+            device_class: device.device_class.clone(),
+        });
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -161,5 +182,44 @@ impl DeviceType {
         } else {
             Self::Any
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(device_class: &str) -> Device {
+        Device {
+            device_id: "3U5FS5RTCU".to_string(),
+            name: "Bedroom".to_string(),
+            device_number: "2aad01f93080336008ab1bfab3a47a639ce2ebe2".to_string(),
+            device_platform: "ios".to_string(),
+            status: "c".to_string(),
+            device_class: device_class.to_string(),
+            expiration_date: None,
+        }
+    }
+
+    #[test]
+    fn tvos_device_registered_as_tvos_passes() {
+        assert!(check_device_class(&device("tvOS"), Some(DeviceType::Tvos)).is_ok());
+    }
+
+    #[test]
+    fn tvos_device_registered_as_ipod_fails() {
+        let err = check_device_class(&device("ipod"), Some(DeviceType::Tvos)).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::DeviceClassMismatch { ref device_class, .. } if device_class == "ipod"
+        ));
+        assert!(err.to_string().starts_with("[device_class_mismatch]"));
+    }
+
+    #[test]
+    fn other_device_types_are_not_checked() {
+        assert!(check_device_class(&device("ipod"), Some(DeviceType::Ios)).is_ok());
+        assert!(check_device_class(&device("ipod"), Some(DeviceType::Any)).is_ok());
+        assert!(check_device_class(&device("ipod"), None).is_ok());
     }
 }
