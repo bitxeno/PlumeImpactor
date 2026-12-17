@@ -32,6 +32,17 @@ pub enum Error {
          then retry with that authorization."
     )]
     CertificateResetRequired(Vec<Cert>),
+    #[error(
+        "[device_class_mismatch] Apple registered device {name} ({udid}) as \"{device_class}\" \
+         instead of tvOS, so its tvOS provisioning profile will not include it. Delete the device \
+         from the account and install again; if Apple registers it the same way, contact Apple \
+         Developer Support or use another Apple ID."
+    )]
+    DeviceClassMismatch {
+        name: String,
+        udid: String,
+        device_class: String,
+    },
     #[error("Developer API error {result_code} (HTTP {http_code:?}): {message} [URL: {url}]")]
     DeveloperApi {
         url: String,
