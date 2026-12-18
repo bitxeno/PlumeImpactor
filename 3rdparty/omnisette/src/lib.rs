@@ -85,6 +85,12 @@ pub struct AnisetteConfiguration {
     login_mode: bool,
     /// Server to use for states holding a pre-ADIB `adi_pb`.
     legacy_server_url_v3: Option<String>,
+    /// Identity a login presents instead of the one its state recorded.
+    ///
+    /// Applied only while `login_mode` is set, so a refresh or a signing
+    /// request keeps the identity the account's token was issued with.  See
+    /// [`adi_proxy::CURRENT_CLIENT_INFO_HEADER`] for why it exists.
+    client_info_override: Option<(String, String)>,
 }
 
 impl Default for AnisetteConfiguration {
@@ -103,7 +109,28 @@ impl AnisetteConfiguration {
             account_id: None,
             login_mode: false,
             legacy_server_url_v3: Some(LEGACY_ANISETTE_URL_V3.to_string()),
+            client_info_override: Some((
+                adi_proxy::CURRENT_CLIENT_INFO_HEADER.to_string(),
+                adi_proxy::CURRENT_USER_AGENT.to_string(),
+            )),
         }
+    }
+
+    /// Identity a login presents instead of the one the account recorded.
+    ///
+    /// `None` restores the identity the anisette server advertises, which is
+    /// what to do once that identity is current again.
+    pub fn set_client_info_override(
+        mut self,
+        client_info: Option<String>,
+        user_agent: Option<String>,
+    ) -> AnisetteConfiguration {
+        self.client_info_override = client_info.zip(user_agent);
+        self
+    }
+
+    pub fn client_info_override(&self) -> Option<&(String, String)> {
+        self.client_info_override.as_ref()
     }
 
     pub fn anisette_url(&self) -> &String {
@@ -267,6 +294,7 @@ impl AnisetteHeaders {
                     .map(|_| configuration.configuration_path().clone()),
                 configuration.legacy_server_url_v3().cloned(),
                 configuration.account_id().map(str::to_owned),
+                configuration.client_info_override().cloned(),
             ),
         )));
 

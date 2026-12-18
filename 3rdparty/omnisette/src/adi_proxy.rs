@@ -122,6 +122,25 @@ pub trait ConfigurableADIProxy: ADIProxy {
 }
 
 pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+
+/// Identity a login presents to GrandSlam.
+///
+/// The anisette servers still advertise `<MacBookPro13,3> <Mac OS X;10.12.6;16G29>`,
+/// which Apple no longer trusts: it downgrades the session to SMS-only
+/// verification and challenges every login that follows an accepted code, so
+/// the code prompt never stops.  A current, self-consistent Mac identity gets
+/// trusted-device verification instead.
+///
+/// The OS has to be written `Mac OS X`; `<macOS;` is answered with 503.  The
+/// User-Agent belongs to the same identity, because a mismatched pair is
+/// rejected too.
+///
+/// Clear [`AnisetteConfiguration::set_client_info_override`] once the anisette
+/// servers advertise a current identity, so logins go back to using it.
+pub const CURRENT_CLIENT_INFO_HEADER: &str =
+    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const CURRENT_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
 pub const MACOS_CLIENT_INFO_HEADER: &str =
     "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const LOOKUP_CLIENT_INFO: &str = MACOS_CLIENT_INFO_HEADER;
