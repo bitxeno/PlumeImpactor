@@ -216,8 +216,6 @@ pub struct AnisetteData {
     one_time_password: String,
     routing_info: String,
     device_description: String,
-    /// Set only for an account whose identity carries a User-Agent of its own.
-    user_agent: Option<String>,
     local_user_id: String,
     device_unique_identifier: String,
 }
@@ -226,7 +224,7 @@ impl AnisetteData {
     pub fn get_headers(&self, serial: String) -> HashMap<String, String> {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
-        let mut headers = HashMap::from_iter(
+        HashMap::from_iter(
             [
                 (
                     "X-Apple-I-Client-Time".to_string(),
@@ -249,13 +247,7 @@ impl AnisetteData {
                 ),
             ]
             .into_iter(),
-        );
-
-        if let Some(user_agent) = &self.user_agent {
-            headers.insert("User-Agent".to_string(), user_agent.clone());
-        }
-
-        headers
+        )
     }
 }
 
@@ -495,7 +487,6 @@ impl AnisetteClient {
                 one_time_password,
                 routing_info,
                 device_description: state.identity().0.to_string(),
-                user_agent: None,
                 local_user_id: encode_hex(&state.md_lu()),
                 device_unique_identifier: state.device_id(),
             }),
@@ -725,8 +716,6 @@ pub struct RemoteAnisetteProviderV3 {
     legacy_server_url: Option<String>,
     /// Email for the account-scoped state file, if available.
     account_email: Option<String>,
-    /// Identity a login presents instead of the one the state recorded.
-    client_info_override: Option<(String, String)>,
 }
 
 impl RemoteAnisetteProviderV3 {
@@ -754,7 +743,6 @@ impl RemoteAnisetteProviderV3 {
             legacy_root,
             legacy_server_url,
             None,
-            None,
         )
     }
 
@@ -766,7 +754,6 @@ impl RemoteAnisetteProviderV3 {
         legacy_root: Option<PathBuf>,
         legacy_server_url: Option<String>,
         account_email: Option<String>,
-        client_info_override: Option<(String, String)>,
     ) -> RemoteAnisetteProviderV3 {
         let account_scoped = configuration_path_is_account_dir(&configuration_path);
         RemoteAnisetteProviderV3 {
@@ -782,7 +769,6 @@ impl RemoteAnisetteProviderV3 {
             legacy_root,
             legacy_server_url,
             account_email,
-            client_info_override,
         }
     }
 
@@ -872,17 +858,7 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         // an explicit user action (`reset-anisette`).
         let needs_provision = !has_adi || (self.login_mode && !has_identity);
 
-        let override_identity = self
-            .client_info_override
-            .as_ref()
-            .filter(|_| self.login_mode)
-            .cloned();
-
-        // A login presents the override identity; everything else keeps the
-        // identity the account recorded, so tokens issued earlier stay valid.
-        let identity = if let Some(identity) = override_identity.clone() {
-            identity
-        } else if has_identity {
+        let identity = if has_identity {
             let (ci, ua) = state.identity();
             (ci.to_string(), ua.to_string())
         } else if needs_provision {
@@ -899,16 +875,6 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             let state = self.state.as_mut().unwrap();
             client.provision(state, &identity.0, &identity.1).await?;
             self.persist_state()?;
-        }
-
-        // Keep the login identity in memory only: a failed login must not
-        // rewrite the identity of an account that already works.  The caller
-        // persists it once the login succeeds (see `record_login_identity`).
-        if let Some((client_info, user_agent)) = override_identity {
-            self.state
-                .as_mut()
-                .unwrap()
-                .set_identity(client_info, user_agent);
         }
 
         // Never auto-recover by re-provisioning: a rejected adi means the user
@@ -938,15 +904,7 @@ impl RemoteAnisetteProviderV3 {
     async fn get_headers_from_state(&self) -> Result<AnisetteData, AnisetteError> {
         let client = self.client.as_ref().unwrap();
         let state = self.state.as_ref().unwrap();
-        let mut data = client.get_headers(state).await?;
-        // The identity and its User-Agent are one pair: Apple rejects a
-        // mismatched combination.  Only an account that logs in with the
-        // override identity has one to send, so every other account keeps
-        // whatever User-Agent its caller already sets.
-        if state.client_info.as_deref() == Some(crate::adi_proxy::CURRENT_CLIENT_INFO_HEADER) {
-            data.user_agent = state.user_agent.clone();
-        }
-        Ok(data)
+        client.get_headers(state).await
     }
 
     fn persist_state(&mut self) -> Result<(), AnisetteError> {
@@ -982,34 +940,6 @@ pub fn reset_state_file(path: &PathBuf) -> Result<(), AnisetteError> {
 /// Reset an account's state while preserving its email in the new plist.
 pub fn reset_state_file_for_account(path: &PathBuf, email: &str) -> Result<(), AnisetteError> {
     reset_state_file_with_email(path, Some(email))
-}
-
-/// Record the identity a successful login presented, so later refreshes and
-/// signing requests keep using it.
-///
-/// The token a login obtains is bound to the identity it was issued with, so
-/// the override only becomes the account's identity once the login succeeded.
-/// Only `client_info` and `user_agent` change; `keychain_identifier`, `adi_pb`
-/// and `email` are kept, so the device identity is untouched.  A state file
-/// that does not exist yet is left alone: there is nothing to keep, and the
-/// next login provisions one with this identity anyway.
-pub fn record_login_identity(
-    config: &crate::AnisetteConfiguration,
-    client_info: &str,
-    user_agent: &str,
-) -> Result<(), AnisetteError> {
-    if config.account_id().is_none() {
-        // The legacy shared state is read only.
-        return Ok(());
-    }
-
-    let path = config.state_dir().join("state.plist");
-    let Ok(mut state) = plist::from_file::<_, AnisetteState>(&path) else {
-        return Ok(());
-    };
-    state.set_identity(client_info.to_owned(), user_agent.to_owned());
-    plist::to_file_xml(&path, &state)?;
-    Ok(())
 }
 
 fn reset_state_file_with_email(path: &PathBuf, email: Option<&str>) -> Result<(), AnisetteError> {
@@ -1120,7 +1050,6 @@ mod tests {
             Some(dir.clone()),
             None,
             Some(email.clone()),
-            None,
         );
         provider.state = Some(super::AnisetteState::new());
         provider.persist_state()?;
@@ -1159,56 +1088,6 @@ mod tests {
                 .get_authentication_headers()
                 .await?
         );
-        Ok(())
-    }
-
-    /// A login presents the override identity; clearing it restores the one
-    /// the anisette server advertises, which is how this is switched off.
-    #[test]
-    fn override_identity_is_configurable() {
-        let config = crate::AnisetteConfiguration::new();
-        assert_eq!(
-            config.client_info_override().map(|(ci, _)| ci.as_str()),
-            Some(crate::adi_proxy::CURRENT_CLIENT_INFO_HEADER)
-        );
-
-        let cleared = crate::AnisetteConfiguration::new().set_client_info_override(None, None);
-        assert_eq!(cleared.client_info_override(), None);
-    }
-
-    /// The override becomes the account's identity only after a login
-    /// succeeded, and it never touches the device identity or the adi.
-    #[test]
-    fn recording_the_login_identity_keeps_the_device_identity() -> Result<(), AnisetteError> {
-        let dir = std::env::temp_dir().join(format!("omnisette-{}", Uuid::new_v4()));
-        let config = crate::AnisetteConfiguration::new()
-            .set_configuration_path(dir.clone())
-            .set_account_id("login@example.com".to_string());
-        let account_dir = config.state_dir();
-        std::fs::create_dir_all(&account_dir)?;
-
-        let mut state = super::AnisetteState::with_identifier([3u8; 16]);
-        state.adi_pb = Some(vec![1, 2, 3]);
-        state.set_email("login@example.com".to_string());
-        plist::to_file_xml(account_dir.join("state.plist"), &state)?;
-
-        super::record_login_identity(
-            &config,
-            crate::adi_proxy::CURRENT_CLIENT_INFO_HEADER,
-            crate::adi_proxy::CURRENT_USER_AGENT,
-        )?;
-
-        let saved: super::AnisetteState = plist::from_file(account_dir.join("state.plist"))?;
-        assert_eq!(saved.keychain_identifier, [3u8; 16]);
-        assert_eq!(saved.adi_pb, Some(vec![1, 2, 3]));
-        assert_eq!(saved.email.as_deref(), Some("login@example.com"));
-        assert_eq!(
-            saved.identity().0,
-            crate::adi_proxy::CURRENT_CLIENT_INFO_HEADER
-        );
-        assert_eq!(saved.identity().1, crate::adi_proxy::CURRENT_USER_AGENT);
-
-        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

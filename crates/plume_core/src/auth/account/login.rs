@@ -173,13 +173,9 @@ impl Account {
                 LoginState::NeedsLogin => {
                     response = _self.login_email_pass(&username, &password).await?
                 }
-                LoginState::LoggedIn => {
-                    _self.record_login_identity().await;
-                    return Ok(_self);
-                }
+                LoginState::LoggedIn => return Ok(_self),
                 LoginState::NeedsExtraStep(step) => {
                     if _self.get_pet().is_some() {
-                        _self.record_login_identity().await;
                         return Ok(_self);
                     } else {
                         return Err(Error::ExtraStep(step));
@@ -209,7 +205,7 @@ impl Account {
         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
         gsa_headers.insert(
             "User-Agent",
-            HeaderValue::from_str(anisette.grand_slam_user_agent()).unwrap(),
+            HeaderValue::from_str("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0").unwrap(),
         );
         gsa_headers.insert(
             "X-MMe-Client-Info",
@@ -356,26 +352,5 @@ impl Account {
             *locked = locked.refresh().await.unwrap();
         }
         locked.clone()
-    }
-
-    /// Make the identity this login presented the account's own, so refreshes
-    /// and signing requests keep using it.
-    ///
-    /// Only a login that overrode the identity does anything here.  The token
-    /// is bound to that identity, so it becomes the recorded one only now that
-    /// the login succeeded; a failure leaves the account untouched.  A write
-    /// failure is logged and ignored: the account did log in.
-    async fn record_login_identity(&self) {
-        let anisette = self.get_anisette().await;
-        let Some((client_info, user_agent)) = anisette.config.client_info_override() else {
-            return;
-        };
-        if let Err(err) = omnisette::remote_anisette_v3::record_login_identity(
-            &anisette.config,
-            client_info,
-            user_agent,
-        ) {
-            log::warn!("Failed to record the login identity: {}", err);
-        }
     }
 }

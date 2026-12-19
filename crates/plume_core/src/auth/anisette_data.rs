@@ -19,9 +19,6 @@ use crate::Error;
 
 const AUTHKIT_CLIENT_INFO: &str = "com.apple.AuthKit/1 (com.apple.akd/1.0)";
 
-/// User-Agent sent when no login identity was overridden.
-const LEGACY_USER_AGENT: &str = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
-
 pub(crate) fn normalize_client_info(client_info: &str) -> String {
     match client_info.split('<').nth(3) {
         Some(segment) => {
@@ -60,10 +57,6 @@ impl AnisetteData {
     /// Used by login: provisions a fresh `adi_pb` with the current server
     /// identity instead of reusing the account's existing state.
     pub async fn new_for_login(config: AnisetteConfiguration) -> Result<Self, Error> {
-        // Keep login mode on the stored config: `refresh()` rebuilds the data
-        // from it, and losing it would silently drop the login identity once
-        // the user takes longer than the refresh interval to enter a code.
-        let config = config.set_login_mode(true);
         let mut b = AnisetteHeaders::get_login_anisette_headers_provider(config.clone())?;
         let base_headers = b.provider.get_authentication_headers().await?;
 
@@ -88,19 +81,6 @@ impl AnisetteData {
                     .map(String::as_str)
             })
             .map(normalize_client_info)
-    }
-
-    /// User-Agent that belongs to the identity these headers carry.
-    ///
-    /// The provider sets it for an account whose identity has one of its own
-    /// (a login override, or an account that logged in with it).  Everything
-    /// else keeps [`LEGACY_USER_AGENT`], because Apple binds the token it
-    /// issued to the identity it was issued with.
-    pub fn grand_slam_user_agent(&self) -> &str {
-        self.base_headers
-            .get("User-Agent")
-            .map(String::as_str)
-            .unwrap_or(LEGACY_USER_AGENT)
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -169,11 +149,6 @@ impl AnisetteData {
     pub fn to_plist(&self, cpd: bool, client_info: bool, app_info: bool) -> plist::Dictionary {
         let mut plist = plist::Dictionary::new();
         for (key, value) in self.generate_headers(cpd, client_info, app_info).iter() {
-            // The User-Agent is an HTTP header, not part of the client provided
-            // data Apple receives in the request body.
-            if key.eq_ignore_ascii_case("user-agent") {
-                continue;
-            }
             plist.insert(key.to_owned(), plist::Value::String(value.to_owned()));
         }
 
@@ -234,21 +209,6 @@ mod tests {
             headers.get("X-Mme-Client-Info").unwrap(),
             "<Pixel 7> <Android;14;UQ1A.240205.002> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
         );
-    }
-
-    /// An account that has not logged in again keeps the User-Agent its token
-    /// was issued with, and the User-Agent never reaches the request body.
-    #[test]
-    fn user_agent_follows_the_headers_and_stays_out_of_the_body() {
-        let mut data = data_with_client_info(CLIENT_INFO_HEADER);
-        assert_eq!(data.grand_slam_user_agent(), LEGACY_USER_AGENT);
-
-        let current = omnisette::adi_proxy::CURRENT_USER_AGENT;
-        data.base_headers
-            .insert("User-Agent".to_string(), current.to_string());
-
-        assert_eq!(data.grand_slam_user_agent(), current);
-        assert!(!data.to_plist(true, false, false).contains_key("User-Agent"));
     }
 
     /// Apple rejects a lowercased `X-Mme-Client-Info` with 403, so the lookup

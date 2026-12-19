@@ -164,11 +164,7 @@ impl Account {
             headers.insert("Content-Type", HeaderValue::from_static("application/json"));
             headers.insert("Accept", HeaderValue::from_static("application/json"));
         }
-        // The identity these headers carry brings its own User-Agent; without
-        // one, keep the one this endpoint has always been called with.
-        if !headers.contains_key("User-Agent") {
-            headers.insert("User-Agent", HeaderValue::from_static("Xcode"));
-        }
+        headers.insert("User-Agent", HeaderValue::from_static("Xcode"));
         headers.insert("Accept-Language", HeaderValue::from_static("en-us"));
         headers.append(
             "X-Apple-Identity-Token",
