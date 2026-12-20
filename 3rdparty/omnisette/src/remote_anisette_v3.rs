@@ -95,6 +95,54 @@ pub const DEFAULT_CLIENT_INFO: &str =
     "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 
+/// Identity used to provision and log in when the anisette server advertises
+/// one whose OS is written `macOS`.
+///
+/// Apple answers SRP init with HTTP 503 when `X-Mme-Client-Info` writes the
+/// OS as `macOS`, and accepts `Mac OS X`.  mac-ani.jkcoxson.com started
+/// advertising `<Mac15,7> <macOS;27.0;26A5378j>` in December 2026, so every
+/// new login through it failed (bitxeno/atvloadly#340).  This is the pair the
+/// reporter of that issue logged in and signed with.  The User-Agent belongs
+/// to the identity, so the two are always swapped together.
+pub const MAC_OS_X_CLIENT_INFO: &str =
+    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const MAC_OS_X_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
+/// True when `client_info` writes the OS as `macOS`, which Apple refuses at
+/// login.  The OS is the second `<...>` component.
+fn writes_os_as_macos(client_info: &str) -> bool {
+    client_info
+        .split('<')
+        .nth(2)
+        .is_some_and(|os| os.trim_start().starts_with("macOS;"))
+}
+
+/// Identity to provision a new state with, given the one the server
+/// advertises.  Anything Apple accepts is used as it is.
+fn provisioning_identity(info: AnisetteClientInfo) -> AnisetteClientInfo {
+    if !writes_os_as_macos(&info.client_info) {
+        return info;
+    }
+    warn!(
+        "Anisette server advertises {}, which Apple refuses at login; using {} instead",
+        info.client_info, MAC_OS_X_CLIENT_INFO
+    );
+    AnisetteClientInfo {
+        client_info: MAC_OS_X_CLIENT_INFO.to_string(),
+        user_agent: MAC_OS_X_USER_AGENT.to_string(),
+    }
+}
+
+/// Whether a request keeps the identity the state recorded.
+///
+/// A refresh always does: the account's token is bound to it.  A login does
+/// unless the recorded identity writes the OS as `macOS`.  Apple refuses such
+/// a login, so no token can be bound to it, and keeping it would make every
+/// login of the account fail the same way.
+fn keeps_recorded_identity(state: &AnisetteState, login_mode: bool) -> bool {
+    state.has_recorded_identity() && !(login_mode && writes_os_as_macos(state.identity().0))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct AnisetteState {
     #[serde(
@@ -398,6 +446,7 @@ impl AnisetteClient {
         let http_client = make_reqwest()?;
         let response = send_with_retry(|| http_client.get(&path)).await?;
         let client_info = decode_json::<AnisetteClientInfo>(response, "/v3/client_info").await?;
+        let client_info = provisioning_identity(client_info);
         Ok(AnisetteClient { client_info, url })
     }
 
@@ -848,17 +897,18 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 
         let state = self.state.as_ref().unwrap();
         let has_adi = state.is_provisioned();
-        let has_identity = state.has_recorded_identity();
+        let keep_identity = keeps_recorded_identity(state, self.login_mode);
 
         // An account that already has a working `adi_pb` keeps it, on login as
         // well as on refresh.  Provisioning only happens when there is no adi
         // yet, or when a legacy state (provisioned before identities were
-        // recorded) is used for a login and therefore has to adopt the server
-        // identity.  Nothing here ever discards an existing adi: resetting is
-        // an explicit user action (`reset-anisette`).
-        let needs_provision = !has_adi || (self.login_mode && !has_identity);
+        // recorded) or a state whose identity Apple refuses at login is used for
+        // a login and therefore has to adopt the server identity.  Outside a
+        // login nothing here ever discards an existing adi: resetting is an
+        // explicit user action (`reset-anisette`).
+        let needs_provision = !has_adi || (self.login_mode && !keep_identity);
 
-        let identity = if has_identity {
+        let identity = if keep_identity {
             let (ci, ua) = state.identity();
             (ci.to_string(), ua.to_string())
         } else if needs_provision {
@@ -1013,6 +1063,81 @@ mod tests {
         assert!(state.has_recorded_identity());
         assert_eq!(state.identity().0, "<PC> <Windows;6.2(0,0);9200> <x>");
         assert_eq!(state.identity().1, "ua");
+    }
+
+    /// mac-ani.jkcoxson.com's identity since December 2026 (atvloadly#340).
+    const JKCOXSON_CLIENT_INFO: &str =
+        "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    /// new.ani.sidestore.io's and ani3.stikstore.app's identity.
+    const SIDESTORE_CLIENT_INFO: &str =
+        "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+    #[test]
+    fn os_is_read_from_its_own_component() {
+        assert!(super::writes_os_as_macos(JKCOXSON_CLIENT_INFO));
+        assert!(super::writes_os_as_macos(super::DEFAULT_CLIENT_INFO));
+        assert!(!super::writes_os_as_macos(SIDESTORE_CLIENT_INFO));
+        assert!(!super::writes_os_as_macos(super::MAC_OS_X_CLIENT_INFO));
+        assert!(!super::writes_os_as_macos(
+            "<PC> <Windows;6.2(0,0);9200> <x>"
+        ));
+        assert!(!super::writes_os_as_macos("<macOS;1;2> <Mac OS X;1;2> <x>"));
+        assert!(!super::writes_os_as_macos(""));
+    }
+
+    #[test]
+    fn macos_server_identity_is_swapped_for_mac_os_x() {
+        let identity = super::provisioning_identity(super::AnisetteClientInfo {
+            client_info: JKCOXSON_CLIENT_INFO.into(),
+            user_agent: "akd/1.0 CFNetwork/808.1.4".into(),
+        });
+        assert_eq!(identity.client_info, super::MAC_OS_X_CLIENT_INFO);
+        assert_eq!(identity.user_agent, super::MAC_OS_X_USER_AGENT);
+    }
+
+    #[test]
+    fn mac_os_x_server_identity_is_kept() {
+        let identity = super::provisioning_identity(super::AnisetteClientInfo {
+            client_info: SIDESTORE_CLIENT_INFO.into(),
+            user_agent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".into(),
+        });
+        assert_eq!(identity.client_info, SIDESTORE_CLIENT_INFO);
+        assert_eq!(
+            identity.user_agent,
+            "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+        );
+    }
+
+    /// A state provisioned through the server before the swap recorded the
+    /// refused identity.  A login has to provision past it; a refresh keeps
+    /// whatever the account's token was issued with.
+    #[test]
+    fn login_drops_a_recorded_macos_identity() {
+        let mut state = super::AnisetteState::new();
+        state.set_identity(
+            JKCOXSON_CLIENT_INFO.into(),
+            "akd/1.0 CFNetwork/808.1.4".into(),
+        );
+        assert!(!super::keeps_recorded_identity(&state, true));
+        assert!(super::keeps_recorded_identity(&state, false));
+    }
+
+    #[test]
+    fn login_keeps_a_recorded_mac_os_x_identity() {
+        let mut state = super::AnisetteState::new();
+        state.set_identity(SIDESTORE_CLIENT_INFO.into(), "ua".into());
+        assert!(super::keeps_recorded_identity(&state, true));
+        assert!(super::keeps_recorded_identity(&state, false));
+    }
+
+    /// A state from before identities were recorded has nothing to keep; it
+    /// still falls back to the macOS default on refresh, as before.
+    #[test]
+    fn legacy_state_has_no_identity_to_keep() {
+        let state = super::AnisetteState::new();
+        assert!(!super::keeps_recorded_identity(&state, true));
+        assert!(!super::keeps_recorded_identity(&state, false));
+        assert_eq!(state.identity().0, super::DEFAULT_CLIENT_INFO);
     }
 
     #[test]
