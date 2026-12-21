@@ -37,6 +37,18 @@ pub enum AnisetteError {
     InvalidArgument(String),
     #[error("Anisette not provisioned!")]
     AnisetteNotProvisioned,
+    /// `/v3/get_headers` answered `GetHeadersError` saying this server does not
+    /// recognise the stored `adi_pb` (`-45061`: stale, expired, or issued by
+    /// another server).  The raw server message is kept for logging, and the
+    /// provider can recover by provisioning a new state against this server.
+    #[error("Anisette server rejected the stored anisette data: {0}")]
+    AnisetteServerRejected(String),
+    /// `/v3/get_headers` answered `GetHeadersError` saying Apple rejected the
+    /// identity the stored `adi_pb` was provisioned with (`-80045`).  The raw
+    /// server message is kept; provisioning the same identity again does not
+    /// fix this, so it is reported without automatic recovery.
+    #[error("Anisette identity rejected by Apple: {0}")]
+    AnisetteIdentityRejected(String),
     #[error("Plist serialization error {0}")]
     PlistError(#[from] plist::Error),
     #[error("Request Error {0}")]
