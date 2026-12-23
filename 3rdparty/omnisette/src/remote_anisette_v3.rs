@@ -124,11 +124,13 @@ fn provisioning_identity(info: AnisetteClientInfo) -> AnisetteClientInfo {
         return info;
     }
     warn!(
-        "Anisette server advertises {}, which Apple refuses at login; using {} instead",
-        info.client_info, MAC_OS_X_CLIENT_INFO
+        "Anisette server advertises {}, whose OS name Apple refuses at login; keeping the model and writing Mac OS X",
+        info.client_info
     );
     AnisetteClientInfo {
-        client_info: MAC_OS_X_CLIENT_INFO.to_string(),
+        // Keep the server's own machine: its ADI data is tied to that model, and
+        // a different one gives SRP -29004. Only the OS name is rewritten.
+        client_info: info.client_info.replacen("<macOS;", "<Mac OS X;", 1),
         user_agent: MAC_OS_X_USER_AGENT.to_string(),
     }
 }
@@ -1195,7 +1197,10 @@ mod tests {
             client_info: JKCOXSON_CLIENT_INFO.into(),
             user_agent: "akd/1.0 CFNetwork/808.1.4".into(),
         });
-        assert_eq!(identity.client_info, super::MAC_OS_X_CLIENT_INFO);
+        assert_eq!(
+            identity.client_info,
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
         assert_eq!(identity.user_agent, super::MAC_OS_X_USER_AGENT);
     }
 
