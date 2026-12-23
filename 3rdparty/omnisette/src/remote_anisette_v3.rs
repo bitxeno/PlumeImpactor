@@ -1045,7 +1045,7 @@ impl RemoteAnisetteProviderV3 {
             .state
             .as_ref()
             .and_then(|s| s.adi_pb.as_deref())
-            .map(|adi| AdiFormat::of(adi) != AdiFormat::Adib)
+            .map(|adi| AdiFormat::of(adi) == AdiFormat::Legacy)
             .unwrap_or(false);
         if legacy_adi {
             if let Some(url) = &self.legacy_server_url {
@@ -1533,6 +1533,50 @@ mod tests {
 
         let _ = provider.reset_state_for_reprovisioning();
         assert!(provider.client.is_none());
+    }
+
+    #[test]
+    fn json_adi_envelope_stays_on_the_configured_server() {
+        let configured = "http://192.168.1.1:6969".to_string();
+        let mut provider = RemoteAnisetteProviderV3::with_mode(
+            configured.clone(),
+            std::env::temp_dir()
+                .join("omnisette-test")
+                .join("anisette")
+                .join("account"),
+            "0".to_string(),
+            false,
+            None,
+            Some(crate::LEGACY_ANISETTE_URL_V3.to_string()),
+        );
+        let mut state = super::AnisetteState::new();
+        state.set_adi_pb_for_test(br#"{"provider":"macos-adid","version":1}"#.to_vec());
+        provider.state = Some(state);
+
+        assert_eq!(provider.effective_server_url(), configured);
+    }
+
+    #[test]
+    fn legacy_adi_blob_routes_to_the_legacy_server() {
+        let mut provider = RemoteAnisetteProviderV3::with_mode(
+            "http://192.168.1.1:6969".to_string(),
+            std::env::temp_dir()
+                .join("omnisette-test")
+                .join("anisette")
+                .join("account"),
+            "0".to_string(),
+            false,
+            None,
+            Some(crate::LEGACY_ANISETTE_URL_V3.to_string()),
+        );
+        let mut state = super::AnisetteState::new();
+        state.set_adi_pb_for_test(vec![0, 0, 0, 1, 2, 3]);
+        provider.state = Some(state);
+
+        assert_eq!(
+            provider.effective_server_url(),
+            crate::LEGACY_ANISETTE_URL_V3
+        );
     }
 
     #[tokio::test]
