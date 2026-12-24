@@ -1,0 +1,27 @@
+name: Check
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check
+        run: cargo check --locked -p plumesign
+
+      # The fetch_anisette tests contact public anisette servers and Apple.
+      - name: Test
+        run: >
+          cargo test --locked
+          -p plumesign -p plume_core -p plume_store -p plume_utils -p omnisette
+          -- --skip fetch_anisette
