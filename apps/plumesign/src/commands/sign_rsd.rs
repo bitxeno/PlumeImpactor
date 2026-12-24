@@ -209,6 +209,9 @@ pub async fn execute(args: SignArgs) -> Result<()> {
             match refresh_profiles_only(&args, dev, &mut handle, &mut handshake, device_type).await
             {
                 Ok(()) => return Ok(()),
+                // Anisette state is shared by both flows, so falling back
+                // would only repeat the same failure after extra work.
+                Err(error) if is_anisette_error(&error) => return Err(error),
                 Err(error) => log::warn!(
                     "Profile-only refresh failed, falling back to the full refresh flow: {error:#}"
                 ),
@@ -382,6 +385,20 @@ pub async fn execute(args: SignArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// True when `error` is an anisette failure, including one wrapped in context.
+///
+/// The profile-only fast path falls back to the full refresh flow for errors it
+/// cannot handle, but an anisette rejection affects both flows.  Returning it
+/// immediately reports the real cause instead of hiding it behind a fallback
+/// warning and failing again later.
+fn is_anisette_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<plume_core::Error>()
+            .is_some_and(|error| matches!(error, plume_core::Error::Anisette(_)))
+    })
 }
 
 /// Renews the provisioning profiles of an installed app without copying or

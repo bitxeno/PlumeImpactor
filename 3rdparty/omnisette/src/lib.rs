@@ -39,9 +39,13 @@ pub enum AnisetteError {
     AnisetteNotProvisioned,
     /// `/v3/get_headers` answered `GetHeadersError` saying this server does not
     /// recognise the stored `adi_pb` (`-45061`: stale, expired, or issued by
-    /// another server).  The raw server message is kept for logging, and the
-    /// provider can recover by provisioning a new state against this server.
-    #[error("Anisette server rejected the stored anisette data: {0}")]
+    /// another server).  The raw server message is kept and reported to the
+    /// caller; the stored state is left untouched instead of being reset
+    /// automatically.
+    #[error(
+        "Anisette server rejected the stored anisette data. \
+         Please reset anisette data and log in again: {0}"
+    )]
     AnisetteServerRejected(String),
     /// `/v3/get_headers` answered `GetHeadersError` saying Apple rejected the
     /// identity the stored `adi_pb` was provisioned with (`-80045`).  The raw

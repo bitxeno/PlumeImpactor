@@ -339,19 +339,6 @@ const HTTP_RETRY_DELAY: Duration = Duration::from_secs(3);
 /// for the OS TCP timeout (~75s on macOS) on every attempt.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How many provisioning operations one call may perform.
-///
-/// A state the server rejects with -45061 is discarded and provisioned again
-/// with a new identifier, but repeated rejection must not loop forever.  The
-/// same three-attempt budget is used by isideload's anisette provider.
-const MAX_PROVISIONING_ATTEMPTS: usize = 3;
-
-/// Next re-provisioning attempt after `completed` successful provisioning
-/// operations, or `None` when the budget is spent.
-fn next_reprovisioning_attempt(completed: usize) -> Option<usize> {
-    (completed < MAX_PROVISIONING_ATTEMPTS).then_some(completed + 1)
-}
-
 /// Decode a JSON body, turning an empty or malformed body into a readable
 /// error instead of a bare "error decoding response body".
 async fn decode_json<T: serde::de::DeserializeOwned>(
@@ -458,12 +445,13 @@ fn websocket_base_url(base: &str) -> String {
 
 /// Turn the `message` of a `/v3/get_headers` `GetHeadersError` into an error.
 ///
-/// `-45061` (this server does not know the stored `adi_pb`; reprovision
-/// required) is recoverable and gets its own variant so the provider can
-/// reset and provision again.  `-80045` (Apple rejects the identity the
-/// `adi_pb` was provisioned with) is not.  Both keep the server's raw message
-/// instead of collapsing onto [`AnisetteError::AnisetteNotProvisioned`], which
-/// only describes a state that has no local `adi_pb` at all.
+/// `-45061` (this server does not know the stored `adi_pb`) and `-80045`
+/// (Apple rejects the identity the `adi_pb` was provisioned with) each get
+/// their own variant and keep the server's raw message instead of collapsing
+/// onto [`AnisetteError::AnisetteNotProvisioned`], which only describes a
+/// state that has no local `adi_pb` at all.  Neither is recovered from
+/// automatically: the stored state is left untouched and the error is
+/// reported to the caller.
 fn get_headers_error(message: String) -> AnisetteError {
     if message.contains("-45061") {
         AnisetteError::AnisetteServerRejected(message)
@@ -1137,85 +1125,49 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             self.load_state()?;
         }
 
-        // Provisioning operations performed by this call, including one for a
-        // state that has no `adi_pb` yet.  Like isideload's three attempts,
-        // a rejected state is rebuilt, but an endless -45061 loop is not.
-        let mut provisioning_attempts = 0usize;
-        // Identity to keep when a refresh has to rebuild a rejected state.
-        let mut preserved_identity: Option<(String, String)> = None;
+        // With the built-in default server, a stored pre-ADIB `adi_pb` goes
+        // to the legacy fallback.  A custom server is always used as
+        // configured, whatever format the stored state has.
+        self.ensure_client().await?;
+        let (server_client_info, server_user_agent) = {
+            let (ci, ua) = self.client.as_ref().unwrap().server_identity();
+            (ci.to_string(), ua.to_string())
+        };
 
-        loop {
-            // With the built-in default server, a stored pre-ADIB `adi_pb`
-            // goes to the legacy fallback.  A custom server is always used
-            // as configured, whatever format the stored state has.
-            self.ensure_client().await?;
-            let (server_client_info, server_user_agent) = {
-                let (ci, ua) = self.client.as_ref().unwrap().server_identity();
+        let (needs_provision, identity) = {
+            let state = self.state.as_ref().unwrap();
+            let has_adi = state.is_provisioned();
+            let keep_identity = keeps_recorded_identity(state, self.login_mode);
+
+            // An account that already has a working `adi_pb` keeps it, on
+            // login as well as on refresh.  Provisioning happens only when
+            // there is no adi yet, or when a login has to adopt the server
+            // identity (no recorded identity, or one that writes macOS).
+            let needs_provision = !has_adi || (self.login_mode && !keep_identity);
+
+            let identity = if keep_identity {
+                let (ci, ua) = state.identity();
                 (ci.to_string(), ua.to_string())
+            } else {
+                // A brand-new state, a login, or a state Apple refuses at
+                // login uses the identity advertised by this server.
+                (server_client_info, server_user_agent)
             };
+            (needs_provision, identity)
+        };
 
-            let (needs_provision, identity) = {
-                let state = self.state.as_ref().unwrap();
-                let has_adi = state.is_provisioned();
-                let keep_identity = keeps_recorded_identity(state, self.login_mode);
-
-                // An account that already has a working `adi_pb` keeps it, on
-                // login as well as on refresh.  Provisioning happens when there
-                // is no adi yet, when a login has to adopt the server identity
-                // (no recorded identity, or one that writes macOS), and after
-                // the server rejected the stored state with -45061.
-                let needs_provision = !has_adi || (self.login_mode && !keep_identity);
-
-                let identity = if let Some(preserved) = preserved_identity.take() {
-                    // A refresh rebuilt after -45061: the Apple token is bound
-                    // to the identity recorded in the discarded state.
-                    preserved
-                } else if keep_identity {
-                    let (ci, ua) = state.identity();
-                    (ci.to_string(), ua.to_string())
-                } else {
-                    // A brand-new state, a login, or a state Apple refuses at
-                    // login uses the identity advertised by this server.
-                    (server_client_info, server_user_agent)
-                };
-                (needs_provision, identity)
-            };
-
-            if needs_provision {
-                let client = self.client.as_ref().unwrap();
-                let state = self.state.as_mut().unwrap();
-                client.provision(state, &identity.0, &identity.1).await?;
-                provisioning_attempts += 1;
-                self.persist_state()?;
-            }
-
-            match self.get_headers_from_state().await {
-                Ok(data) => return Ok(data.get_headers(self.serial.clone())),
-                Err(error @ AnisetteError::AnisetteServerRejected(_)) => {
-                    // The server does not know this adi_pb (-45061).  A fresh
-                    // state with a new keychain identifier can be provisioned
-                    // on this server, as isideload does.  -80045 and every
-                    // other error propagate without touching the state.
-                    let Some(attempt) = next_reprovisioning_attempt(provisioning_attempts)
-                    else {
-                        warn!(
-                            "anisette state is still rejected after {} provisioning attempts; \
-                             giving up: {error}",
-                            provisioning_attempts
-                        );
-                        return Err(error);
-                    };
-                    preserved_identity = self.reset_state_for_reprovisioning();
-                    warn!(
-                        "anisette server does not recognise the stored state; resetting it and \
-                         provisioning again ({}/{}): {error}",
-                        attempt,
-                        MAX_PROVISIONING_ATTEMPTS
-                    );
-                }
-                Err(error) => return Err(error),
-            }
+        if needs_provision {
+            let client = self.client.as_ref().unwrap();
+            let state = self.state.as_mut().unwrap();
+            client.provision(state, &identity.0, &identity.1).await?;
+            self.persist_state()?;
         }
+
+        // A server rejection such as -45061 is returned to the caller as-is.
+        // The stored state is not reset automatically; resetting it is an
+        // explicit `plumesign anisette reset` action.
+        let data = self.get_headers_from_state().await?;
+        Ok(data.get_headers(self.serial.clone()))
     }
 }
 
@@ -1230,46 +1182,6 @@ impl RemoteAnisetteProviderV3 {
             self.client = Some(AnisetteClient::new(url).await?);
         }
         Ok(())
-    }
-
-    /// Discard a state the server rejected with -45061 and prepare a fresh one.
-    ///
-    /// The new state gets a random keychain identifier and no `adi_pb`, so the
-    /// next pass provisions it.  Returns the identity a refresh must provision
-    /// with: its Apple token is bound to the identity recorded in the old
-    /// state.  A login has no token yet and adopts the server identity, so it
-    /// gets `None`.
-    fn reset_state_for_reprovisioning(&mut self) -> Option<(String, String)> {
-        let (preserved_identity, email) = match self.state.as_ref() {
-            Some(state) => {
-                let identity = if self.login_mode {
-                    None
-                } else {
-                    let (ci, ua) = state.identity();
-                    Some((ci.to_string(), ua.to_string()))
-                };
-                let email = state.email.clone().or_else(|| self.account_email.clone());
-                (identity, email)
-            }
-            None => (None, self.account_email.clone()),
-        };
-
-        let mut fresh = AnisetteState::new();
-        if let Some(email) = email {
-            fresh.set_email(email);
-        }
-        self.state = Some(fresh);
-
-        // On the default server a legacy server can be selected from the
-        // stored `adi_pb` format.  If the rejected state used one, the fresh
-        // state has to go to the configured server instead of reusing that
-        // client.  Custom servers are always reused.
-        let current_url = self.client.as_ref().map(|client| client.url.clone());
-        if current_url.is_some_and(|url| url != self.effective_server_url()) {
-            self.client = None;
-        }
-
-        preserved_identity
     }
 
     /// Server to talk to for the state currently loaded.
@@ -1561,6 +1473,7 @@ mod tests {
         }
         let shown = err.to_string();
         assert!(shown.contains("server rejected the stored anisette data"));
+        assert!(shown.contains("Please reset anisette data and log in again"));
         assert!(shown.contains("-45061"));
         assert!(shown.contains("not modern-profile state"));
         assert!(!shown.contains("Anisette not provisioned!"));
@@ -1583,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn only_45061_is_recoverable() {
+    fn rejected_server_and_identity_errors_keep_their_own_variants() {
         assert!(matches!(
             super::get_headers_error("not provisioned (-45061)".to_string()),
             AnisetteError::AnisetteServerRejected(_)
@@ -1622,164 +1535,149 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn reprovisioning_stops_after_three_provisioning_attempts() {
-        assert_eq!(super::next_reprovisioning_attempt(0), Some(1));
-        assert_eq!(super::next_reprovisioning_attempt(1), Some(2));
-        assert_eq!(super::next_reprovisioning_attempt(2), Some(3));
-        assert_eq!(super::next_reprovisioning_attempt(3), None);
-        assert_eq!(super::next_reprovisioning_attempt(4), None);
+    /// Minimal HTTP server for the two endpoints a refresh with an existing
+    /// state calls: `/v3/client_info` and `/v3/get_headers`.  It answers
+    /// `-45061` to the latter and records the request lines it received.
+    fn spawn_rejecting_anisette_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex};
+
+        const EXPECTED_REQUESTS: usize = 2;
+
+        fn read_request(stream: &mut TcpStream) -> String {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).expect("read request");
+                assert!(read > 0, "client closed before sending request headers");
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(header_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("content length"))
+                    })
+                    .unwrap_or(0);
+                let total = header_end + 4 + content_length;
+                while buffer.len() < total {
+                    let read = stream.read(&mut chunk).expect("read request body");
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                return headers;
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock anisette server");
+        let address = listener.local_addr().expect("mock server address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..EXPECTED_REQUESTS {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let headers = read_request(&mut stream);
+                let request_line = headers.lines().next().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push(request_line.clone());
+                let body = if request_line.starts_with("GET /v3/client_info ") {
+                    r#"{"client_info":"<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"}"#
+                } else if request_line.starts_with("POST /v3/get_headers ") {
+                    r#"{"result":"GetHeadersError","message":"not provisioned for this server (-45061); reprovision required: adi_pb is not modern-profile state"}"#
+                } else {
+                    r#"{"result":"Unexpected"}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                stream.flush().ok();
+            }
+        });
+        (format!("http://{address}"), requests, handle)
     }
 
-    #[test]
-    fn refresh_recovery_replaces_state_but_keeps_recorded_identity() {
-        const OLD_CLIENT_INFO: &str =
-            "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-        const OLD_USER_AGENT: &str = "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
-        let old_identifier = [7u8; 16];
-        let mut old = super::AnisetteState::with_identifier(old_identifier);
-        old.set_identity(OLD_CLIENT_INFO.into(), OLD_USER_AGENT.into());
-        old.set_adi_pb_for_test(vec![1, 2, 3, 4]);
-        old.set_email("user@example.com".into());
+    #[tokio::test]
+    async fn server_rejection_is_reported_without_resetting_stored_state(
+    ) -> Result<(), AnisetteError> {
+        let (url, requests, server) = spawn_rejecting_anisette_server();
+        let root = std::env::temp_dir().join(format!("omnisette-{}", Uuid::new_v4()));
+        let account_dir = root.join("anisette").join("account-hash");
+        std::fs::create_dir_all(&account_dir)?;
 
-        let mut provider = RemoteAnisetteProviderV3::new(
-            DEFAULT_ANISETTE_URL_V3.to_string(),
-            std::env::temp_dir()
-                .join("omnisette-test")
-                .join("anisette")
-                .join("account"),
-            "0".to_string(),
+        let mut stored = super::AnisetteState::with_identifier([7u8; 16]);
+        stored.set_identity(
+            super::MAC_OS_X_CLIENT_INFO.to_string(),
+            super::MAC_OS_X_USER_AGENT.to_string(),
         );
-        provider.state = Some(old);
+        stored.set_adi_pb_for_test(vec![1, 2, 3, 4]);
+        stored.set_email("user@example.com".into());
+        let state_path = account_dir.join("state.plist");
+        plist::to_file_xml(&state_path, &stored)?;
+        let original_file = std::fs::read(&state_path)?;
+        let original_device = stored.device_id_for_test();
 
-        let preserved = provider.reset_state_for_reprovisioning();
-        assert_eq!(
-            preserved,
-            Some((OLD_CLIENT_INFO.to_string(), OLD_USER_AGENT.to_string()))
-        );
-        let fresh = provider.state.as_ref().unwrap();
-        assert!(!fresh.is_provisioned());
-        assert_ne!(
-            fresh.device_id_for_test(),
-            Uuid::from_bytes(old_identifier).to_string()
-        );
-        assert!(!fresh.has_recorded_identity());
-        assert_eq!(fresh.email.as_deref(), Some("user@example.com"));
-    }
-
-    #[test]
-    fn refresh_recovery_of_unrecorded_state_keeps_default_identity() {
-        let mut old = super::AnisetteState::new();
-        old.set_adi_pb_for_test(vec![1, 2, 3, 4]);
-
-        let mut provider = RemoteAnisetteProviderV3::new(
-            DEFAULT_ANISETTE_URL_V3.to_string(),
-            std::env::temp_dir()
-                .join("omnisette-test")
-                .join("anisette")
-                .join("account"),
-            "0".to_string(),
-        );
-        provider.state = Some(old);
-
-        assert_eq!(
-            provider.reset_state_for_reprovisioning(),
-            Some((
-                super::DEFAULT_CLIENT_INFO.to_string(),
-                super::DEFAULT_USER_AGENT.to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn login_recovery_discards_recorded_identity() {
-        let old_identifier = [9u8; 16];
-        let mut old = super::AnisetteState::with_identifier(old_identifier);
-        old.set_identity(
-            "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-                .into(),
-            "old-agent".into(),
-        );
-        old.set_adi_pb_for_test(vec![1, 2, 3, 4]);
-        old.set_email("login@example.com".into());
-
-        let mut provider = RemoteAnisetteProviderV3::with_mode(
-            DEFAULT_ANISETTE_URL_V3.to_string(),
-            std::env::temp_dir()
-                .join("omnisette-test")
-                .join("anisette")
-                .join("account"),
-            "0".to_string(),
-            true,
-            None,
-            None,
-        );
-        provider.state = Some(old);
-
-        // A login has no token bound to the discarded identity yet; the next
-        // pass adopts the current server identity for the fresh state.
-        assert_eq!(provider.reset_state_for_reprovisioning(), None);
-        let fresh = provider.state.as_ref().unwrap();
-        assert!(!fresh.is_provisioned());
-        assert!(!fresh.has_recorded_identity());
-        assert_ne!(
-            fresh.device_id_for_test(),
-            Uuid::from_bytes(old_identifier).to_string()
-        );
-        assert_eq!(fresh.email.as_deref(), Some("login@example.com"));
-    }
-
-    #[test]
-    fn recovery_keeps_client_for_the_configured_server() {
-        let client = super::AnisetteClient {
-            client_info: super::AnisetteClientInfo {
-                client_info: super::MAC_OS_X_CLIENT_INFO.to_string(),
-                user_agent: super::MAC_OS_X_USER_AGENT.to_string(),
-            },
-            url: DEFAULT_ANISETTE_URL_V3.to_string(),
-        };
-        let mut provider = RemoteAnisetteProviderV3::new(
-            DEFAULT_ANISETTE_URL_V3.to_string(),
-            std::env::temp_dir()
-                .join("omnisette-test")
-                .join("anisette")
-                .join("account"),
-            "0".to_string(),
-        );
-        provider.client = Some(client);
-        provider.state = Some(super::AnisetteState::new());
-
-        let _ = provider.reset_state_for_reprovisioning();
-        assert!(provider.client.is_some());
-    }
-
-    #[test]
-    fn recovery_drops_client_bound_to_the_legacy_server() {
-        let client = super::AnisetteClient {
-            client_info: super::AnisetteClientInfo {
-                client_info: super::MAC_OS_X_CLIENT_INFO.to_string(),
-                user_agent: super::MAC_OS_X_USER_AGENT.to_string(),
-            },
-            url: crate::LEGACY_ANISETTE_URL_V3.to_string(),
-        };
-        let mut provider = RemoteAnisetteProviderV3::with_mode(
-            DEFAULT_ANISETTE_URL_V3.to_string(),
-            std::env::temp_dir()
-                .join("omnisette-test")
-                .join("anisette")
-                .join("account"),
+        let mut provider = RemoteAnisetteProviderV3::with_account_email(
+            url,
+            account_dir.clone(),
             "0".to_string(),
             false,
+            Some(root.clone()),
             None,
-            Some(crate::LEGACY_ANISETTE_URL_V3.to_string()),
+            Some("user@example.com".to_string()),
         );
-        provider.client = Some(client);
-        let mut old = super::AnisetteState::new();
-        old.set_adi_pb_for_test(vec![0, 0, 0, 1, 2, 3]);
-        provider.state = Some(old);
 
-        let _ = provider.reset_state_for_reprovisioning();
-        assert!(provider.client.is_none());
+        let error = provider
+            .get_anisette_headers(false)
+            .await
+            .expect_err("-45061 must be reported to the caller");
+        match &error {
+            AnisetteError::AnisetteServerRejected(raw) => {
+                assert!(raw.contains("-45061"));
+                assert!(raw.contains("not modern-profile state"));
+            }
+            other => panic!("expected AnisetteServerRejected, got {other:?}"),
+        }
+        assert!(error.to_string().contains("-45061"));
+
+        let state = provider.state.as_ref().expect("state loaded");
+        assert_eq!(state.device_id_for_test(), original_device);
+        assert_eq!(
+            state.identity_for_test(),
+            (super::MAC_OS_X_CLIENT_INFO, super::MAC_OS_X_USER_AGENT)
+        );
+        assert_eq!(state.adi_pb.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(state.email.as_deref(), Some("user@example.com"));
+        assert_eq!(std::fs::read(&state_path)?, original_file);
+
+        server.join().expect("mock server stopped cleanly");
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                "GET /v3/client_info HTTP/1.1".to_string(),
+                "POST /v3/get_headers HTTP/1.1".to_string(),
+            ]
+        );
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
