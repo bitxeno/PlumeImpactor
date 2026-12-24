@@ -20,8 +20,13 @@ use uuid::Uuid;
 
 use crate::{anisette_headers_provider::AnisetteHeadersProvider, AnisetteError};
 
-fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
-    plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
+fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, AnisetteError> {
+    let buf = plist_to_buf(value)?;
+    String::from_utf8(buf).map_err(|err| {
+        AnisetteError::ProvisioningFailed(format!(
+            "could not encode provisioning request as UTF-8: {err}"
+        ))
+    })
 }
 
 fn plist_to_buf<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, plist::Error> {
@@ -73,8 +78,8 @@ fn base64_encode(data: &[u8]) -> String {
     general_purpose::STANDARD.encode(data)
 }
 
-fn base64_decode(data: &str) -> Vec<u8> {
-    general_purpose::STANDARD.decode(data.trim()).unwrap()
+fn base64_decode(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    general_purpose::STANDARD.decode(data.trim())
 }
 
 #[derive(Deserialize)]
@@ -468,6 +473,221 @@ fn get_headers_error(message: String) -> AnisetteError {
     }
 }
 
+fn provisioning_failed(stage: &'static str, detail: impl Into<String>) -> AnisetteError {
+    AnisetteError::ProvisioningFailed(format!("{stage}: {}", detail.into()))
+}
+
+fn parse_apple_dictionary(
+    stage: &'static str,
+    http_status: reqwest::StatusCode,
+    body: &str,
+) -> Result<Dictionary, AnisetteError> {
+    let value = plist::Value::from_reader(Cursor::new(body.as_bytes())).map_err(|err| {
+        provisioning_failed(
+            stage,
+            format!("HTTP {http_status}: response is not a valid property list: {err}"),
+        )
+    })?;
+    match value {
+        plist::Value::Dictionary(dictionary) => Ok(dictionary),
+        _ => Err(provisioning_failed(
+            stage,
+            format!("HTTP {http_status}: response property list is not a dictionary"),
+        )),
+    }
+}
+
+/// Read a non-zero `ec`/`em` pair from an Apple status dictionary.
+fn status_error(stage: &'static str, status: &Dictionary) -> Option<AnisetteError> {
+    let Some(code_value) = status.get("ec") else {
+        return None;
+    };
+    let Some(code) = code_value.as_signed_integer() else {
+        return Some(provisioning_failed(
+            stage,
+            "Apple status field 'ec' is not an integer",
+        ));
+    };
+    if code == 0 {
+        return None;
+    }
+    let message = status
+        .get("em")
+        .and_then(plist::Value::as_string)
+        .unwrap_or("Apple returned no error message");
+    Some(AnisetteError::AppleProvisioningRejected {
+        stage,
+        code,
+        message: message.to_string(),
+    })
+}
+
+/// Turn an Apple `Status` refusal into an error carrying its code and message.
+///
+/// The status can be at the top level (for example a refused
+/// `midFinishProvisioning`, which has no `Response` at all) or nested in a
+/// `Response` dictionary.
+fn check_apple_response(stage: &'static str, response: &Dictionary) -> Result<(), AnisetteError> {
+    if let Some(status_value) = response.get("Status") {
+        let status = status_value.as_dictionary().ok_or_else(|| {
+            provisioning_failed(stage, "Apple response field 'Status' is not a dictionary")
+        })?;
+        if let Some(error) = status_error(stage, status) {
+            return Err(error);
+        }
+    } else if let Some(error) = status_error(stage, response) {
+        return Err(error);
+    }
+
+    if let Some(response_value) = response.get("Response") {
+        let nested = response_value.as_dictionary().ok_or_else(|| {
+            provisioning_failed(stage, "Apple response field 'Response' is not a dictionary")
+        })?;
+        if let Some(status_value) = nested.get("Status") {
+            let status = status_value.as_dictionary().ok_or_else(|| {
+                provisioning_failed(
+                    stage,
+                    "Apple response field 'Response.Status' is not a dictionary",
+                )
+            })?;
+            if let Some(error) = status_error(stage, status) {
+                return Err(error);
+            }
+        } else if let Some(error) = status_error(stage, nested) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn dictionary_field<'a>(
+    stage: &'static str,
+    parent: &'a Dictionary,
+    key: &str,
+) -> Result<&'a Dictionary, AnisetteError> {
+    match parent.get(key) {
+        Some(plist::Value::Dictionary(dictionary)) => Ok(dictionary),
+        Some(_) => Err(provisioning_failed(
+            stage,
+            format!("field '{key}' is not a dictionary"),
+        )),
+        None => Err(provisioning_failed(
+            stage,
+            format!("missing dictionary field '{key}'"),
+        )),
+    }
+}
+
+fn string_field<'a>(
+    stage: &'static str,
+    parent: &'a Dictionary,
+    key: &str,
+) -> Result<&'a str, AnisetteError> {
+    match parent.get(key) {
+        Some(plist::Value::String(value)) => Ok(value.as_str()),
+        Some(_) => Err(provisioning_failed(
+            stage,
+            format!("field '{key}' is not a string"),
+        )),
+        None => Err(provisioning_failed(
+            stage,
+            format!("missing string field '{key}'"),
+        )),
+    }
+}
+
+/// Parse the `GsService2/lookup` response and return the two provisioning URLs.
+fn parse_lookup_response(
+    http_status: reqwest::StatusCode,
+    body: &str,
+) -> Result<(String, String), AnisetteError> {
+    const STAGE: &str = "lookup";
+    let response = parse_apple_dictionary(STAGE, http_status, body)?;
+    check_apple_response(STAGE, &response)?;
+    let urls = dictionary_field(STAGE, &response, "urls")?;
+    let start = string_field(STAGE, urls, "midStartProvisioning")?.to_string();
+    let finish = string_field(STAGE, urls, "midFinishProvisioning")?.to_string();
+    Ok((start, finish))
+}
+
+/// Parse Apple's answer to the first provisioning request (`spim`).
+fn parse_start_provisioning_response(
+    http_status: reqwest::StatusCode,
+    body: &str,
+) -> Result<String, AnisetteError> {
+    const STAGE: &str = "midStartProvisioning";
+    let response = parse_apple_dictionary(STAGE, http_status, body)?;
+    check_apple_response(STAGE, &response)?;
+    let payload = dictionary_field(STAGE, &response, "Response")?;
+    Ok(string_field(STAGE, payload, "spim")?.to_string())
+}
+
+/// Parse Apple's answer to the second provisioning request (`ptm` and `tk`).
+///
+/// A refusal can carry only a top-level `Status` and no `Response`; it is
+/// returned as [`AnisetteError::AppleProvisioningRejected`] with Apple's `ec`
+/// and `em` instead of panicking on the missing fields.
+fn parse_finish_provisioning_response(
+    http_status: reqwest::StatusCode,
+    body: &str,
+) -> Result<(String, String), AnisetteError> {
+    const STAGE: &str = "midFinishProvisioning";
+    let response = parse_apple_dictionary(STAGE, http_status, body)?;
+    check_apple_response(STAGE, &response)?;
+    let payload = dictionary_field(STAGE, &response, "Response")?;
+    let ptm = string_field(STAGE, payload, "ptm")?.to_string();
+    let tk = string_field(STAGE, payload, "tk")?.to_string();
+    Ok((ptm, tk))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "result")]
+enum ProvisionMessage {
+    GiveIdentifier,
+    GiveStartProvisioningData,
+    GiveEndProvisioningData {
+        cpim: String,
+    },
+    ProvisioningSuccess {
+        adi_pb: String,
+    },
+    Timeout,
+    InvalidIdentifier,
+    StartProvisioningError {
+        #[serde(default)]
+        message: Option<String>,
+    },
+    EndProvisioningError {
+        #[serde(default)]
+        message: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+fn excerpt(text: &str) -> String {
+    const MAX_CHARS: usize = 256;
+    if text.chars().count() <= MAX_CHARS {
+        text.to_string()
+    } else {
+        let mut short: String = text.chars().take(MAX_CHARS).collect();
+        short.push_str("...");
+        short
+    }
+}
+
+fn parse_provision_message(text: &str) -> Result<ProvisionMessage, AnisetteError> {
+    serde_json::from_str(text).map_err(|err| {
+        provisioning_failed(
+            "provisioning_session",
+            format!(
+                "unexpected message from anisette server: {err}; message: {}",
+                excerpt(text)
+            ),
+        )
+    })
+}
+
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
         // The URL is user configurable, so tolerate a trailing slash and
@@ -589,27 +809,11 @@ impl AnisetteClient {
             )
             .send()
             .await?;
+        let http_status = resp.status();
         let text = resp.text().await?;
 
-        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-        let urls = protocol_val
-            .as_dictionary()
-            .unwrap()
-            .get("urls")
-            .unwrap()
-            .as_dictionary()
-            .unwrap();
-
-        let start_provisioning_url = urls
-            .get("midStartProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
-        let end_provisioning_url = urls
-            .get("midFinishProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
+        let (start_provisioning_url, end_provisioning_url) =
+            parse_lookup_response(http_status, &text)?;
         debug!(
             "Got provisioning urls: {} and {}",
             start_provisioning_url, end_provisioning_url
@@ -631,30 +835,33 @@ impl AnisetteClient {
             ))
         })??;
 
-        #[derive(Deserialize)]
-        #[serde(tag = "result")]
-        enum ProvisionInput {
-            GiveIdentifier,
-            GiveStartProvisioningData,
-            GiveEndProvisioningData {
-                #[allow(dead_code)] // it's not even dead, rust just has problems
-                cpim: String,
-            },
-            ProvisioningSuccess {
-                #[allow(dead_code)] // it's not even dead, rust just has problems
-                adi_pb: String,
-            },
-        }
-
         loop {
-            let Some(Ok(data)) = connection.next().await else {
-                continue;
+            let data = match connection.next().await {
+                Some(Ok(data)) => data,
+                Some(Err(err)) => return Err(AnisetteError::WsError(err)),
+                None => {
+                    return Err(provisioning_failed(
+                        "provisioning_session",
+                        "anisette server closed the connection before ProvisioningSuccess",
+                    ));
+                }
             };
+            if data.is_close() {
+                return Err(provisioning_failed(
+                    "provisioning_session",
+                    "anisette server closed the connection before ProvisioningSuccess",
+                ));
+            }
             if data.is_text() {
-                let txt = data.to_text().unwrap();
-                let msg: ProvisionInput = serde_json::from_str(txt)?;
+                let txt = data.to_text().map_err(|err| {
+                    provisioning_failed(
+                        "provisioning_session",
+                        format!("anisette server sent an unreadable text message: {err}"),
+                    )
+                })?;
+                let msg = parse_provision_message(txt)?;
                 match msg {
-                    ProvisionInput::GiveIdentifier => {
+                    ProvisionMessage::GiveIdentifier => {
                         #[derive(Serialize)]
                         struct Identifier {
                             identifier: String, // base64
@@ -666,7 +873,7 @@ impl AnisetteClient {
                             .send(Message::Text(serde_json::to_string(&identifier)?.into()))
                             .await?;
                     }
-                    ProvisionInput::GiveStartProvisioningData => {
+                    ProvisionMessage::GiveStartProvisioningData => {
                         let http_client = make_reqwest()?;
                         let body_data = ProvisionBodyData {
                             header: Dictionary::new(),
@@ -675,41 +882,28 @@ impl AnisetteClient {
                         let resp = self
                             .build_apple_request(
                                 state,
-                                http_client.post(start_provisioning_url),
+                                http_client.post(&start_provisioning_url),
                                 client_info,
                                 user_agent,
                             )
                             .body(plist_to_string(&body_data)?)
                             .send()
                             .await?;
+                        let http_status = resp.status();
                         let text = resp.text().await?;
-
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let spim = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap()
-                            .get("spim")
-                            .unwrap()
-                            .as_string()
-                            .unwrap();
+                        let spim = parse_start_provisioning_response(http_status, &text)?;
 
                         debug!("GiveStartProvisioningData");
                         #[derive(Serialize)]
                         struct Spim {
                             spim: String, // base64
                         }
-                        let spim = Spim {
-                            spim: spim.to_string(),
-                        };
+                        let spim = Spim { spim };
                         connection
                             .send(Message::Text(serde_json::to_string(&spim)?.into()))
                             .await?;
                     }
-                    ProvisionInput::GiveEndProvisioningData { cpim } => {
+                    ProvisionMessage::GiveEndProvisioningData { cpim } => {
                         let http_client = make_reqwest()?;
                         let body_data = ProvisionBodyData {
                             header: Dictionary::new(),
@@ -718,23 +912,16 @@ impl AnisetteClient {
                         let resp = self
                             .build_apple_request(
                                 state,
-                                http_client.post(end_provisioning_url),
+                                http_client.post(&end_provisioning_url),
                                 client_info,
                                 user_agent,
                             )
                             .body(plist_to_string(&body_data)?)
                             .send()
                             .await?;
+                        let http_status = resp.status();
                         let text = resp.text().await?;
-
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let response = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap();
+                        let (ptm, tk) = parse_finish_provisioning_response(http_status, &text)?;
 
                         debug!("GiveEndProvisioningData");
 
@@ -743,26 +930,68 @@ impl AnisetteClient {
                             ptm: &'t str,
                             tk: &'t str,
                         }
-                        let end_provisioning = EndProvisioning {
-                            ptm: response.get("ptm").unwrap().as_string().unwrap(),
-                            tk: response.get("tk").unwrap().as_string().unwrap(),
-                        };
+                        let end_provisioning = EndProvisioning { ptm: &ptm, tk: &tk };
                         connection
                             .send(Message::Text(
                                 serde_json::to_string(&end_provisioning)?.into(),
                             ))
                             .await?;
                     }
-                    ProvisionInput::ProvisioningSuccess { adi_pb } => {
+                    ProvisionMessage::ProvisioningSuccess { adi_pb } => {
                         debug!("ProvisioningSuccess");
-                        state.adi_pb = Some(base64_decode(&adi_pb));
+                        let adi_pb = base64_decode(&adi_pb).map_err(|err| {
+                            provisioning_failed(
+                                "provisioning_session",
+                                format!("anisette server returned invalid adi_pb: {err}"),
+                            )
+                        })?;
+                        state.adi_pb = Some(adi_pb);
                         state.set_identity(client_info.to_string(), user_agent.to_string());
-                        connection.close(None).await?;
+                        if let Err(err) = connection.close(None).await {
+                            debug!("failed to close the provisioning socket cleanly: {err}");
+                        }
                         break;
                     }
+                    ProvisionMessage::Timeout => {
+                        return Err(provisioning_failed(
+                            "provisioning_session",
+                            "anisette server timed out waiting for the next provisioning step",
+                        ));
+                    }
+                    ProvisionMessage::InvalidIdentifier => {
+                        return Err(provisioning_failed(
+                            "provisioning_session",
+                            "anisette server rejected the device identifier",
+                        ));
+                    }
+                    ProvisionMessage::StartProvisioningError { message } => {
+                        return Err(provisioning_failed(
+                            "provisioning_session",
+                            format!(
+                                "anisette server could not start provisioning: {}",
+                                message.as_deref().unwrap_or("no message provided by server")
+                            ),
+                        ));
+                    }
+                    ProvisionMessage::EndProvisioningError { message } => {
+                        return Err(provisioning_failed(
+                            "provisioning_session",
+                            format!(
+                                "anisette server could not finish provisioning: {}",
+                                message.as_deref().unwrap_or("no message provided by server")
+                            ),
+                        ));
+                    }
+                    ProvisionMessage::Unknown => {
+                        return Err(provisioning_failed(
+                            "provisioning_session",
+                            format!(
+                                "anisette server sent an unrecognised message: {}",
+                                excerpt(txt)
+                            ),
+                        ));
+                    }
                 }
-            } else if data.is_close() {
-                break;
             }
         }
 
@@ -1577,6 +1806,255 @@ mod tests {
             provider.effective_server_url(),
             crate::LEGACY_ANISETTE_URL_V3
         );
+    }
+
+    fn apple_plist(entries: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>{entries}</dict></plist>"#
+        )
+    }
+
+    #[test]
+    fn finish_provisioning_refusal_returns_apple_code_and_message() {
+        let body = apple_plist(
+            r#"<key>Status</key><dict>
+                <key>ec</key><integer>-22410</integer>
+                <key>em</key><string>Provisioning is not allowed for this device.</string>
+            </dict>"#,
+        );
+
+        let err = super::parse_finish_provisioning_response(reqwest::StatusCode::OK, &body)
+            .expect_err("a refusal without Response/ptm must be an error, not a panic");
+        match &err {
+            AnisetteError::AppleProvisioningRejected {
+                stage,
+                code,
+                message,
+            } => {
+                assert_eq!(*stage, "midFinishProvisioning");
+                assert_eq!(*code, -22410);
+                assert_eq!(message, "Provisioning is not allowed for this device.");
+            }
+            other => panic!("expected AppleProvisioningRejected, got {other:?}"),
+        }
+        let shown = err.to_string();
+        assert!(shown.contains("midFinishProvisioning"));
+        assert!(shown.contains("-22410"));
+        assert!(shown.contains("Provisioning is not allowed for this device."));
+    }
+
+    #[test]
+    fn finish_provisioning_refusal_inside_response_is_reported() {
+        let body = apple_plist(
+            r#"<key>Response</key><dict>
+                <key>Status</key><dict>
+                    <key>ec</key><integer>-12345</integer>
+                    <key>em</key><string>Nested refusal</string>
+                </dict>
+            </dict>"#,
+        );
+
+        let err = super::parse_finish_provisioning_response(reqwest::StatusCode::OK, &body)
+            .expect_err("a nested refusal must be reported");
+        match err {
+            AnisetteError::AppleProvisioningRejected {
+                stage,
+                code,
+                message,
+            } => {
+                assert_eq!(stage, "midFinishProvisioning");
+                assert_eq!(code, -12345);
+                assert_eq!(message, "Nested refusal");
+            }
+            other => panic!("expected AppleProvisioningRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_provisioning_success_returns_ptm_and_tk() {
+        let body = apple_plist(
+            r#"<key>Status</key><dict><key>ec</key><integer>0</integer></dict>
+            <key>Response</key><dict>
+                <key>Status</key><dict><key>ec</key><integer>0</integer></dict>
+                <key>ptm</key><string>ptm-value</string>
+                <key>tk</key><string>tk-value</string>
+            </dict>"#,
+        );
+
+        let (ptm, tk) =
+            super::parse_finish_provisioning_response(reqwest::StatusCode::OK, &body).unwrap();
+        assert_eq!(ptm, "ptm-value");
+        assert_eq!(tk, "tk-value");
+    }
+
+    #[test]
+    fn finish_provisioning_missing_ptm_is_an_error_not_a_panic() {
+        let body = apple_plist(
+            r#"<key>Response</key><dict>
+                <key>tk</key><string>tk-value</string>
+            </dict>"#,
+        );
+
+        let err = super::parse_finish_provisioning_response(reqwest::StatusCode::OK, &body)
+            .expect_err("missing ptm must be reported");
+        let shown = err.to_string();
+        assert!(matches!(err, AnisetteError::ProvisioningFailed(_)));
+        assert!(shown.contains("midFinishProvisioning"));
+        assert!(shown.contains("ptm"));
+    }
+
+    #[test]
+    fn start_provisioning_refusal_returns_apple_code_and_message() {
+        let body = apple_plist(
+            r#"<key>Status</key><dict>
+                <key>ec</key><integer>-45061</integer>
+                <key>em</key><string>Start refused</string>
+            </dict>"#,
+        );
+
+        let err = super::parse_start_provisioning_response(reqwest::StatusCode::OK, &body)
+            .expect_err("a refused start must be reported");
+        match err {
+            AnisetteError::AppleProvisioningRejected {
+                stage,
+                code,
+                message,
+            } => {
+                assert_eq!(stage, "midStartProvisioning");
+                assert_eq!(code, -45061);
+                assert_eq!(message, "Start refused");
+            }
+            other => panic!("expected AppleProvisioningRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_provisioning_success_returns_spim() {
+        let body = apple_plist(
+            r#"<key>Response</key><dict>
+                <key>spim</key><string>spim-value</string>
+            </dict>"#,
+        );
+
+        assert_eq!(
+            super::parse_start_provisioning_response(reqwest::StatusCode::OK, &body).unwrap(),
+            "spim-value"
+        );
+    }
+
+    #[test]
+    fn lookup_refusal_returns_apple_code_and_message() {
+        let body = apple_plist(
+            r#"<key>Status</key><dict>
+                <key>ec</key><integer>-20101</integer>
+                <key>em</key><string>Lookup refused</string>
+            </dict>"#,
+        );
+
+        let err = super::parse_lookup_response(reqwest::StatusCode::OK, &body)
+            .expect_err("a refused lookup must be reported");
+        match err {
+            AnisetteError::AppleProvisioningRejected {
+                stage,
+                code,
+                message,
+            } => {
+                assert_eq!(stage, "lookup");
+                assert_eq!(code, -20101);
+                assert_eq!(message, "Lookup refused");
+            }
+            other => panic!("expected AppleProvisioningRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lookup_success_returns_both_provisioning_urls() {
+        let body = apple_plist(
+            r#"<key>urls</key><dict>
+                <key>midStartProvisioning</key><string>https://example.test/start</string>
+                <key>midFinishProvisioning</key><string>https://example.test/finish</string>
+            </dict>"#,
+        );
+
+        let (start, finish) =
+            super::parse_lookup_response(reqwest::StatusCode::OK, &body).unwrap();
+        assert_eq!(start, "https://example.test/start");
+        assert_eq!(finish, "https://example.test/finish");
+    }
+
+    #[test]
+    fn non_plist_provisioning_response_reports_http_status_and_stage() {
+        let err = super::parse_finish_provisioning_response(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "<html><body>upstream error</body></html>",
+        )
+        .expect_err("HTML must not be treated as a valid Apple response");
+
+        let shown = err.to_string();
+        assert!(matches!(err, AnisetteError::ProvisioningFailed(_)));
+        assert!(shown.contains("midFinishProvisioning"));
+        assert!(shown.contains("500"));
+        assert!(shown.contains("not a valid property list"));
+    }
+
+    #[test]
+    fn malformed_apple_status_is_reported_without_panicking() {
+        let body = apple_plist(
+            r#"<key>Status</key><dict>
+                <key>ec</key><string>not-an-integer</string>
+                <key>em</key><string>Broken status</string>
+            </dict>"#,
+        );
+
+        let err = super::parse_finish_provisioning_response(reqwest::StatusCode::OK, &body)
+            .expect_err("a malformed status must be reported");
+        let shown = err.to_string();
+        assert!(matches!(err, AnisetteError::ProvisioningFailed(_)));
+        assert!(shown.contains("midFinishProvisioning"));
+        assert!(shown.contains("ec"));
+    }
+
+    #[test]
+    fn provisioning_server_error_messages_are_parsed() {
+        match super::parse_provision_message(
+            r#"{"result":"StartProvisioningError","message":"apple said no"}"#,
+        )
+        .unwrap()
+        {
+            super::ProvisionMessage::StartProvisioningError { message } => {
+                assert_eq!(message.as_deref(), Some("apple said no"));
+            }
+            other => panic!("expected StartProvisioningError, got {other:?}"),
+        }
+        match super::parse_provision_message(
+            r#"{"result":"EndProvisioningError","message":"apple said no again"}"#,
+        )
+        .unwrap()
+        {
+            super::ProvisionMessage::EndProvisioningError { message } => {
+                assert_eq!(message.as_deref(), Some("apple said no again"));
+            }
+            other => panic!("expected EndProvisioningError, got {other:?}"),
+        }
+        assert!(matches!(
+            super::parse_provision_message(r#"{"result":"Timeout"}"#).unwrap(),
+            super::ProvisionMessage::Timeout
+        ));
+        assert!(matches!(
+            super::parse_provision_message(r#"{"result":"SomeFutureReply"}"#).unwrap(),
+            super::ProvisionMessage::Unknown
+        ));
+        assert!(matches!(
+            super::parse_provision_message("not json"),
+            Err(AnisetteError::ProvisioningFailed(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_adi_pb_base64_is_an_error_not_a_panic() {
+        assert!(super::base64_decode("not valid base64!").is_err());
     }
 
     #[tokio::test]

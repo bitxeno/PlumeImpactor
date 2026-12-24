@@ -49,6 +49,20 @@ pub enum AnisetteError {
     /// fix this, so it is reported without automatic recovery.
     #[error("Anisette identity rejected by Apple: {0}")]
     AnisetteIdentityRejected(String),
+    /// Apple refused one of the provisioning requests (`lookup`,
+    /// `midStartProvisioning`, or `midFinishProvisioning`) and answered with
+    /// a non-zero `Status.ec`.  Both the code and Apple's message are kept
+    /// verbatim so a failed refresh can be diagnosed without aborting.
+    #[error("Apple rejected anisette provisioning at {stage} with error {code}: {message}")]
+    AppleProvisioningRejected {
+        stage: &'static str,
+        code: i64,
+        message: String,
+    },
+    /// The remote provisioning exchange could not be completed, or its
+    /// response did not contain the fields the protocol requires.
+    #[error("Anisette provisioning failed: {0}")]
+    ProvisioningFailed(String),
     #[error("Plist serialization error {0}")]
     PlistError(#[from] plist::Error),
     #[error("Request Error {0}")]
