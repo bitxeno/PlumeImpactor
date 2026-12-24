@@ -311,7 +311,8 @@ pub enum AdiFormat {
     Adib,
     /// Pre-ADIB ADI blob (`00 00 00 01 ...`), produced by older servers.
     Legacy,
-    /// Anything else; treated as legacy so it is sent to the legacy server.
+    /// Anything else (for example a server-specific JSON envelope); kept on
+    /// the configured server because only that server knows how to read it.
     Unknown,
 }
 
@@ -1014,7 +1015,8 @@ pub struct RemoteAnisetteProviderV3 {
     /// Whether `configuration_path` is the account's own directory.  Legacy
     /// shared files must never be overwritten.
     account_scoped: bool,
-    /// Server able to consume a pre-ADIB `adi_pb`.
+    /// Fallback for pre-ADIB `adi_pb` data while the built-in default server
+    /// is configured.  Custom servers are always used as configured.
     legacy_server_url: Option<String>,
     /// Email for the account-scoped state file, if available.
     account_email: Option<String>,
@@ -1143,9 +1145,9 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         let mut preserved_identity: Option<(String, String)> = None;
 
         loop {
-            // A stored pre-ADIB `adi_pb` can only be consumed by the legacy
-            // server, so pick the endpoint based on the data we actually have.
-            // New states and fresh provisioning use the configured server.
+            // With the built-in default server, a stored pre-ADIB `adi_pb`
+            // goes to the legacy fallback.  A custom server is always used
+            // as configured, whatever format the stored state has.
             self.ensure_client().await?;
             let (server_client_info, server_user_agent) = {
                 let (ci, ua) = self.client.as_ref().unwrap().server_identity();
@@ -1219,8 +1221,9 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 
 impl RemoteAnisetteProviderV3 {
     /// Make sure a client for the server appropriate to the loaded state
-    /// exists.  A stored pre-ADIB `adi_pb` goes to the legacy server; new
-    /// states and fresh provisioning use the configured server.
+    /// exists.  A custom server is always used; only states on the built-in
+    /// default server can fall back to the legacy server for a pre-ADIB
+    /// `adi_pb`.
     async fn ensure_client(&mut self) -> Result<(), AnisetteError> {
         if self.client.is_none() {
             let url = self.effective_server_url();
@@ -1257,9 +1260,10 @@ impl RemoteAnisetteProviderV3 {
         }
         self.state = Some(fresh);
 
-        // A legacy server is selected from the stored `adi_pb` format.  If the
-        // rejected state used one, the fresh state has to go to the configured
-        // server instead of reusing that client.
+        // On the default server a legacy server can be selected from the
+        // stored `adi_pb` format.  If the rejected state used one, the fresh
+        // state has to go to the configured server instead of reusing that
+        // client.  Custom servers are always reused.
         let current_url = self.client.as_ref().map(|client| client.url.clone());
         if current_url.is_some_and(|url| url != self.effective_server_url()) {
             self.client = None;
@@ -1269,19 +1273,33 @@ impl RemoteAnisetteProviderV3 {
     }
 
     /// Server to talk to for the state currently loaded.
+    ///
+    /// An explicitly configured custom server is always honoured, whatever
+    /// format the stored `adi_pb` has: only that server knows which states it
+    /// issued or can consume.  The legacy fallback exists solely for states
+    /// provisioned against the built-in default server, which no longer
+    /// accepts pre-ADIB blobs.
     fn effective_server_url(&self) -> String {
-        let legacy_adi = self
-            .state
-            .as_ref()
-            .and_then(|s| s.adi_pb.as_deref())
-            .map(|adi| AdiFormat::of(adi) == AdiFormat::Legacy)
-            .unwrap_or(false);
-        if legacy_adi {
-            if let Some(url) = &self.legacy_server_url {
-                return url.clone();
+        if self.uses_default_server() {
+            let legacy_adi = self
+                .state
+                .as_ref()
+                .and_then(|s| s.adi_pb.as_deref())
+                .map(|adi| AdiFormat::of(adi) == AdiFormat::Legacy)
+                .unwrap_or(false);
+            if legacy_adi {
+                if let Some(url) = &self.legacy_server_url {
+                    return url.clone();
+                }
             }
         }
         self.client_url.clone()
+    }
+
+    /// Whether the configured server is the built-in default.  Anything else
+    /// is a custom server and must be used unconditionally.
+    fn uses_default_server(&self) -> bool {
+        self.client_url.trim().trim_end_matches('/') == crate::DEFAULT_ANISETTE_URL_V3
     }
 
     async fn get_headers_from_state(&self) -> Result<AnisetteData, AnisetteError> {
@@ -1786,9 +1804,53 @@ mod tests {
     }
 
     #[test]
-    fn legacy_adi_blob_routes_to_the_legacy_server() {
+    fn legacy_adi_blob_on_default_server_routes_to_the_legacy_server() {
         let mut provider = RemoteAnisetteProviderV3::with_mode(
-            "http://192.168.1.1:6969".to_string(),
+            DEFAULT_ANISETTE_URL_V3.to_string(),
+            std::env::temp_dir()
+                .join("omnisette-test")
+                .join("anisette")
+                .join("account"),
+            "0".to_string(),
+            false,
+            None,
+            Some(crate::LEGACY_ANISETTE_URL_V3.to_string()),
+        );
+        let mut state = super::AnisetteState::new();
+        state.set_adi_pb_for_test(vec![0, 0, 0, 1, 2, 3]);
+        provider.state = Some(state);
+
+        assert_eq!(
+            provider.effective_server_url(),
+            crate::LEGACY_ANISETTE_URL_V3
+        );
+    }
+
+    #[test]
+    fn legacy_adi_blob_on_custom_server_stays_on_configured_server() {
+        let configured = "http://192.168.1.1:6969".to_string();
+        let mut provider = RemoteAnisetteProviderV3::with_mode(
+            configured.clone(),
+            std::env::temp_dir()
+                .join("omnisette-test")
+                .join("anisette")
+                .join("account"),
+            "0".to_string(),
+            false,
+            None,
+            Some(crate::LEGACY_ANISETTE_URL_V3.to_string()),
+        );
+        let mut state = super::AnisetteState::new();
+        state.set_adi_pb_for_test(vec![0, 0, 0, 1, 2, 3]);
+        provider.state = Some(state);
+
+        assert_eq!(provider.effective_server_url(), configured);
+    }
+
+    #[test]
+    fn legacy_adi_blob_on_default_server_with_trailing_slash_routes_to_legacy() {
+        let mut provider = RemoteAnisetteProviderV3::with_mode(
+            format!("{DEFAULT_ANISETTE_URL_V3}/"),
             std::env::temp_dir()
                 .join("omnisette-test")
                 .join("anisette")

@@ -91,8 +91,9 @@ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
 
-/// Server that still speaks the pre-ADIB `adi_pb` format.  Anisette data
-/// provisioned by older versions can only be used against this server.
+/// Fallback server for pre-ADIB `adi_pb` data while the built-in default
+/// server is configured.  An explicitly configured custom server is always
+/// used as configured, whatever format the stored `adi_pb` has.
 pub const LEGACY_ANISETTE_URL_V3: &str = "https://ani.sidestore.io";
 
 /// Directory (relative to `configuration_path`) holding per-account anisette
@@ -109,7 +110,8 @@ pub struct AnisetteConfiguration {
     account_id: Option<String>,
     /// This provider is being created for a login flow.
     login_mode: bool,
-    /// Server to use for states holding a pre-ADIB `adi_pb`.
+    /// Fallback server for states holding a pre-ADIB `adi_pb` when the
+    /// built-in default server is in use.
     legacy_server_url_v3: Option<String>,
 }
 
