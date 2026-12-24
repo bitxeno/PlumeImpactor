@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::{
     fs::{self},
     io::{self, BufReader, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::decompressors::utils::normalize_mode;
@@ -39,6 +39,14 @@ pub fn tar_extract(
         // strip prefixed components. this can be 0 parts, in which case strip does not happen.
         // it's done for when archives contain an enclosing folder
         let filepath = filepath.components().skip(opts.strip).collect::<PathBuf>();
+
+        // an entry must not leave the target folder
+        if filepath.components().any(|component| match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(..) => true,
+            Component::Normal(..) | Component::CurDir => false,
+        }) {
+            continue;
+        }
 
         // because we potentially stripped a component, we may have an empty path, in which case
         // the joined target will be identical to the target folder
@@ -80,4 +88,35 @@ pub fn tar_extract(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExtractOptsBuilder;
+
+    #[test]
+    fn entries_outside_the_target_are_skipped() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for name in ["./dir/a.txt", "../b.txt", "dir/../../c.txt"] {
+            let mut header = tar::Header::new_old();
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"text"[..]).unwrap();
+        }
+        let data: Box<dyn Read> = Box::new(io::Cursor::new(builder.into_inner().unwrap()));
+
+        let root = std::env::temp_dir().join(format!("decompress-{}", std::process::id()));
+        let to = root.join("out");
+        let opts = ExtractOptsBuilder::default().build().unwrap();
+        let files = tar_extract(&mut Archive::new(data), &to, &opts).unwrap();
+        let outside = root.join("b.txt").exists() || root.join("c.txt").exists();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("a.txt"));
+        assert!(!outside);
+    }
 }
