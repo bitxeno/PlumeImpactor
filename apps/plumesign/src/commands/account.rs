@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::{Ok, Result};
@@ -247,7 +247,8 @@ async fn login(args: LoginArgs) -> Result<()> {
         let input = input.trim();
 
         if input.eq_ignore_ascii_case("sms") && can_use_sms {
-            let id = if req.trusted_phone_numbers.len() == 1 {
+            // the menu fails without a terminal, e.g. when atvloadly runs plumesign
+            let id = if req.trusted_phone_numbers.len() == 1 || !std::io::stdin().is_terminal() {
                 req.trusted_phone_numbers[0].id
             } else {
                 let labels: Vec<String> = req
