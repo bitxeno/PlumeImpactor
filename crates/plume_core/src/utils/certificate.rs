@@ -138,7 +138,7 @@ impl CertificateIdentity {
                 .unwrap();
                 let key_pem = priv_key.to_pkcs8_pem(Default::default())?.to_string();
 
-                fs::write(&key_path, &key_pem)?;
+                super::write_private(&key_path, &key_pem)?;
                 identity.new = true;
                 [cert_pem.into_bytes(), key_pem.into_bytes()]
             }
@@ -162,7 +162,7 @@ impl CertificateIdentity {
             .unwrap();
             let key_pem = priv_key.to_pkcs8_pem(Default::default())?.to_string();
 
-            fs::write(&key_path, &key_pem)?;
+            super::write_private(&key_path, &key_pem)?;
             identity.new = true;
             [cert_pem.into_bytes(), key_pem.into_bytes()]
         };
@@ -633,7 +633,7 @@ impl CertificateIdentity {
                 if let Some(parent) = key_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&key_path, key_pem)?;
+                super::write_private(&key_path, key_pem)?;
                 return Ok(());
             }
         }

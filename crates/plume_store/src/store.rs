@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use plume_core::Error;
+use plume_core::{Error, write_private};
 
 use crate::{GsaAccount, RefreshDevice};
 
@@ -51,14 +51,7 @@ impl AccountStore {
     }
 
     pub async fn save(&self) -> Result<(), Error> {
-        if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-
-            tokio::fs::write(path, serde_json::to_string_pretty(self)?).await?;
-        }
-        Ok(())
+        self.save_sync()
     }
 
     pub fn save_sync(&self) -> Result<(), Error> {
@@ -67,7 +60,7 @@ impl AccountStore {
                 std::fs::create_dir_all(parent)?;
             }
 
-            std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+            write_private(path, serde_json::to_string_pretty(self)?)?;
         }
         Ok(())
     }

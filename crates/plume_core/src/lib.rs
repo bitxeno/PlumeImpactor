@@ -9,7 +9,7 @@ pub use omnisette::{
     AnisetteConfiguration, DEFAULT_ANISETTE_URL_V3, LEGACY_ANISETTE_URL_V3, account_dir_name,
 };
 
-pub use utils::{CertificateIdentity, CertificateReset, MobileProvision};
+pub use utils::{CertificateIdentity, CertificateReset, MobileProvision, write_private};
 #[cfg(feature = "tweaks")]
 pub use utils::{MachO, MachOExt};
 
