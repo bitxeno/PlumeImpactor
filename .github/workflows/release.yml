@@ -90,7 +90,9 @@ jobs:
           path: dist/*.exe
 
   build-macos:
-    runs-on: macos-latest
+    # Built on this repo's local Apple Silicon self-hosted runner: GitHub-hosted
+    # macOS arm64 runners were repeatedly unavailable (capacity constraints).
+    runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
