@@ -89,10 +89,10 @@ jobs:
           name: ${{ env.BINARY_NAME }}-windows-x86_64
           path: dist/*.exe
 
-  build-macos:
-    # Built on this repo's local Apple Silicon self-hosted runner: GitHub-hosted
-    # macOS arm64 runners were repeatedly unavailable (capacity constraints).
-    runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
+  build-macos-hosted:
+    # Prefer GitHub-hosted macOS. If it fails (or is cancelled while queued for
+    # runner capacity), build-macos-selfhosted picks up the build instead.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -127,10 +127,52 @@ jobs:
           name: ${{ env.BINARY_NAME }}-macos-universal
           path: dist/*
 
+  build-macos-selfhosted:
+    runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
+    needs: [build-macos-hosted]
+    # Needs the hosted job to have failed or been cancelled; always() lets this
+    # job run despite that result, and !cancelled() avoids starting a build when
+    # the whole workflow run was cancelled on purpose.
+    if: ${{ !cancelled() && always() && (needs.build-macos-hosted.result == 'failure' || needs.build-macos-hosted.result == 'cancelled') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Sync Cargo version from tag
+        if: github.ref_type == 'tag'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Tag: $GITHUB_REF_NAME -> Cargo version: $VERSION"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)*$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' is not valid semver (stripped: '$VERSION'). Use tags like v2.3.0."
+            exit 1
+          fi
+          sed -i '' -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -A3 '\[workspace.package\]' Cargo.toml
+
+      - name: Build binaries
+        run: |
+          cargo build -p plumesign --release --target aarch64-apple-darwin
+          cargo build -p plumesign --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/plumesign-macos-universal \
+            target/aarch64-apple-darwin/release/plumesign \
+            target/x86_64-apple-darwin/release/plumesign
+          lipo -info dist/plumesign-macos-universal
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-macos-universal-selfhosted
+          path: dist/*
+
   release:
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows, build-macos]
+    # Publish only when every other artifact exists and either macOS build succeeded.
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos-hosted.result == 'success' || needs.build-macos-selfhosted.result == 'success') }}
+    needs: [build-linux, build-windows, build-macos-hosted, build-macos-selfhosted]
     steps:
       - name: Download Linux x86_64 artifact
         uses: actions/download-artifact@v4
@@ -150,10 +192,18 @@ jobs:
           name: ${{ env.BINARY_NAME }}-windows-x86_64
           path: prepare/
 
-      - name: Download macOS universal artifact
+      - name: Download macOS universal artifact (hosted)
+        if: ${{ needs.build-macos-hosted.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: ${{ env.BINARY_NAME }}-macos-universal
+          path: prepare/
+
+      - name: Download macOS universal artifact (self-hosted fallback)
+        if: ${{ needs.build-macos-selfhosted.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-macos-universal-selfhosted
           path: prepare/
 
       - name: Prepare uploads
