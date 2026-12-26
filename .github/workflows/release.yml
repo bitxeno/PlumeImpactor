@@ -131,9 +131,10 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
     needs: [build-macos-hosted]
     # Needs the hosted job to have failed or been cancelled; always() lets this
-    # job run despite that result, and !cancelled() avoids starting a build when
-    # the whole workflow run was cancelled on purpose.
-    if: ${{ !cancelled() && always() && (needs.build-macos-hosted.result == 'failure' || needs.build-macos-hosted.result == 'cancelled') }}
+    # job run despite that result. Do not add !cancelled(): when GitHub cancels
+    # the hosted job for lack of runner capacity, cancelled() is true here too
+    # and would skip the fallback.
+    if: ${{ always() && (needs.build-macos-hosted.result == 'failure' || needs.build-macos-hosted.result == 'cancelled') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
