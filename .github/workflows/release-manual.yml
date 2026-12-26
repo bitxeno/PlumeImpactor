@@ -1,0 +1,220 @@
+name: Manual Release
+
+# Tag-triggered releases use GitHub-hosted macOS runners, which can stay queued
+# indefinitely. This workflow is dispatched by hand, builds the latest version
+# tag on the repository's self-hosted Apple Silicon runner, and publishes that
+# tag as a prerelease.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  BINARY_NAME: plumesign
+  # `debug = "full"` in Cargo.toml costs ~40s per arch in link time and emits a
+  # ~140MB dSYM that never ships (the binary is built with `strip = "symbols"`).
+  # Skip generating debug info in CI; local builds keep the full profile.
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.latest-tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest version tag
+        id: latest-tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          TAG="$(git tag --list 'v*' --sort=-version:refname | head -n 1)"
+          if [[ -z "$TAG" ]]; then
+            echo "::error::No v* release tag found"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)*$ ]]; then
+            echo "::error::Latest tag '$TAG' is not valid semver (stripped: '$VERSION')"
+            exit 1
+          fi
+          echo "Latest release tag: $TAG ($(git rev-list -n 1 "$TAG"))"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync Cargo version from tag
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          echo "Tag: $RELEASE_TAG -> Cargo version: $VERSION"
+          sed -i -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -A3 '\[workspace.package\]' Cargo.toml
+
+      - name: Build binaries
+        run: |
+          cargo test -p plume_core --test crypto
+          cargo build -p plumesign --release
+          mkdir -p dist
+          cp target/release/plumesign dist/plumesign-linux-${{ matrix.arch }}
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-linux-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 nasm
+
+      - name: Sync Cargo version from tag
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          echo "Tag: $RELEASE_TAG -> Cargo version: $VERSION"
+          sed -i -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -A3 '\[workspace.package\]' Cargo.toml
+
+      - name: Build binaries
+        run: |
+          cargo build -p plumesign --release --target x86_64-pc-windows-gnu
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/plumesign.exe dist/plumesign-windows-x86_64.exe
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-windows-x86_64
+          path: dist/*.exe
+
+  build-macos:
+    needs: prepare
+    # Same local Apple Silicon runner as 0ba3414. GitHub-hosted macOS jobs were
+    # repeatedly left queued without a runner, which blocked the release.
+    runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Sync Cargo version from tag
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          echo "Tag: $RELEASE_TAG -> Cargo version: $VERSION"
+          sed -i '' -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -A3 '\[workspace.package\]' Cargo.toml
+
+      - name: Build binaries
+        run: |
+          cargo build -p plumesign --release --target aarch64-apple-darwin
+          cargo build -p plumesign --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/plumesign-macos-universal \
+            target/aarch64-apple-darwin/release/plumesign \
+            target/x86_64-apple-darwin/release/plumesign
+          lipo -info dist/plumesign-macos-universal
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-macos-universal
+          path: dist/*
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: [prepare, build-linux, build-windows, build-macos]
+    steps:
+      - name: Download Linux x86_64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-linux-x86_64
+          path: prepare/
+
+      - name: Download Linux aarch64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-linux-aarch64
+          path: prepare/
+
+      - name: Download Windows x86_64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-windows-x86_64
+          path: prepare/
+
+      - name: Download macOS universal artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-macos-universal
+          path: prepare/
+
+      - name: Prepare uploads
+        run: |
+          mkdir -p upload
+          shopt -s globstar nullglob
+          for f in prepare/**/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            if [[ "$base" == *.exe ]]; then
+              cp "$f" upload/
+            else
+              # tar.gz keeps the executable bit that a raw asset loses on download
+              chmod +x "$f"
+              tar -czf "upload/${base}.tar.gz" -C "$(dirname "$f")" "$base"
+            fi
+          done
+          ls -l upload/
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2.5.0
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          files: upload/*
+          generate_release_notes: true
+          prerelease: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
