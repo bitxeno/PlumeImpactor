@@ -23,6 +23,35 @@ use crate::auth::{
 const S2K: &str = "s2k";
 const S2K_FO: &str = "s2k_fo";
 
+/// Client identity sent with the GrandSlam password exchange (`init` and
+/// `complete`). Apple rejects a password exchange that names no client with
+/// -20970 before checking the account's password.
+const LOGIN_CLIENT_BUNDLE_ID: &str = "com.apple.dt.Xcode";
+const LOGIN_CLIENT_APP_NAME: &str = "Xcode";
+
+fn login_exchange_headers(client_info: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
+    headers.insert("Accept", HeaderValue::from_static("*/*"));
+    headers.insert(
+        "User-Agent",
+        HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
+    );
+    headers.insert(
+        "X-MMe-Client-Info",
+        HeaderValue::from_str(client_info).unwrap(),
+    );
+    headers.insert(
+        "X-Apple-I-Client-Bundle-Id",
+        HeaderValue::from_static(LOGIN_CLIENT_BUNDLE_ID),
+    );
+    headers.insert(
+        "X-Apple-Client-App-Name",
+        HeaderValue::from_static(LOGIN_CLIENT_APP_NAME),
+    );
+    headers
+}
+
 #[macro_export]
 macro_rules! plist_get_string {
     ($base:expr, $( $path:literal )+, $final_key:literal) => {{
@@ -197,20 +226,7 @@ impl Account {
 
         let anisette = self.get_anisette().await?;
 
-        let mut gsa_headers = HeaderMap::new();
-        gsa_headers.insert(
-            "Content-Type",
-            HeaderValue::from_str("text/x-xml-plist").unwrap(),
-        );
-        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
-        gsa_headers.insert(
-            "User-Agent",
-            HeaderValue::from_str("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0").unwrap(),
-        );
-        gsa_headers.insert(
-            "X-MMe-Client-Info",
-            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
-        );
+        let mut gsa_headers = login_exchange_headers(&anisette.get_header("x-mme-client-info")?);
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -352,5 +368,47 @@ impl Account {
             *locked = locked.refresh().await?;
         }
         Ok(locked.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_exchange_headers_identify_the_client() {
+        let headers = login_exchange_headers(
+            "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        );
+
+        assert_eq!(
+            headers
+                .get("x-apple-i-client-bundle-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "com.apple.dt.Xcode"
+        );
+        assert_eq!(
+            headers
+                .get("x-apple-client-app-name")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Xcode"
+        );
+    }
+
+    #[test]
+    fn login_exchange_headers_keep_existing_headers() {
+        let headers = login_exchange_headers("client-info");
+
+        assert_eq!(headers.get("content-type").unwrap(), "text/x-xml-plist");
+        assert_eq!(headers.get("accept").unwrap(), "*/*");
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
+        );
+        assert_eq!(headers.get("x-mme-client-info").unwrap(), "client-info");
     }
 }
