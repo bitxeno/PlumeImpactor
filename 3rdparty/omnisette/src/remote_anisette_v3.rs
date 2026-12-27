@@ -1,6 +1,12 @@
 // Implementing the SideStore Anisette v3 protocol
 
-use std::{collections::HashMap, fs, io::Cursor, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::adi_proxy::{AKD_USER_AGENT, LOOKUP_CLIENT_INFO};
 use async_trait::async_trait;
@@ -1076,6 +1082,10 @@ impl AnisetteClient {
     }
 }
 
+/// State of a login while the account may still have a token, which only works
+/// with the state it was issued to. See [`keep_login_state`].
+pub const LOGIN_STATE_FILE: &str = "login.plist";
+
 pub struct RemoteAnisetteProviderV3 {
     client_url: String,
     client: Option<AnisetteClient>,
@@ -1162,10 +1172,19 @@ impl RemoteAnisetteProviderV3 {
     /// Order: the account's own `state.plist`; the legacy shared `state.plist`
     /// (older versions kept a single global state); the legacy local layout
     /// (`identifier` + `adi.pb`).  Legacy files are read only and never
-    /// rewritten, so downgrading keeps working.
+    /// rewritten, so downgrading keeps working.  A login first looks for the
+    /// state of an earlier login that did not get as far as the account.
     fn load_state(&mut self) -> Result<(), AnisetteError> {
         self.owns_state = false;
         let own = self.configuration_path.join("state.plist");
+        if self.login_mode && self.account_scoped {
+            let login = self.configuration_path.join(LOGIN_STATE_FILE);
+            if let Ok(state) = plist::from_file::<_, AnisetteState>(&login) {
+                self.state = Some(state);
+                self.owns_state = true;
+                return Ok(());
+            }
+        }
         if let Ok(state) = plist::from_file::<_, AnisetteState>(&own) {
             self.state = Some(state);
             self.owns_state = true;
@@ -1352,10 +1371,26 @@ impl RemoteAnisetteProviderV3 {
                 // missing email metadata when an old state is reused.
                 state.email = Some(email.clone());
             }
-            plist::to_file_xml(self.configuration_path.join("state.plist"), state)?;
+            let own = self.configuration_path.join("state.plist");
+            let login = self.configuration_path.join(LOGIN_STATE_FILE);
+            let has_legacy_state = self.legacy_root.as_ref().is_some_and(|root| {
+                root.join("state.plist").exists() || root.join("adi.pb").exists()
+            });
+            let separate =
+                self.login_mode && (own.exists() || login.exists() || has_legacy_state);
+            plist::to_file_xml(if separate { login } else { own }, state)?;
             self.owns_state = true;
         }
         Ok(())
+    }
+}
+
+/// Replace the state in `state_dir` with that of the login whose token was
+/// just saved.
+pub fn keep_login_state(state_dir: &Path) -> std::io::Result<()> {
+    match fs::rename(state_dir.join(LOGIN_STATE_FILE), state_dir.join("state.plist")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -1378,6 +1413,10 @@ pub fn reset_state_file_for_account(path: &PathBuf, email: &str) -> Result<(), A
 fn reset_state_file_with_email(path: &PathBuf, email: Option<&str>) -> Result<(), AnisetteError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        match fs::remove_file(parent.join(LOGIN_STATE_FILE)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
     }
     let mut state = AnisetteState::new();
     if let Some(email) = email {

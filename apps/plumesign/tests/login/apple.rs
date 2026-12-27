@@ -56,7 +56,11 @@ impl Request {
 
     fn grandslam(&self) -> Dictionary {
         let body: Dictionary = plist::from_bytes(&self.body).unwrap();
-        body.get("Request").unwrap().as_dictionary().unwrap().clone()
+        body.get("Request")
+            .unwrap()
+            .as_dictionary()
+            .unwrap()
+            .clone()
     }
 
     /// `init`, `complete` or `apptokens` for GrandSlam, otherwise the path.
@@ -77,8 +81,10 @@ struct State {
     second_factor: Option<&'static str>,
     phone: Option<u64>,
     exchange: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
-    /// The identity the app token was given to.
-    token_for: Option<String>,
+    /// The identity and the machine ID that the app token was given to.
+    token_for: Option<(String, String)>,
+    /// Counts the devices, which each get an `adi_pb` of their own.
+    provisioned: u32,
 }
 
 pub struct Apple {
@@ -112,6 +118,16 @@ impl Apple {
             device_id.to_string(),
             (identity.0.to_string(), identity.1.to_string()),
         );
+    }
+
+    /// The app token was given to this identity and `adi_pb`.
+    pub fn signed_in(&self, client_info: &str, adi_pb: &[u8]) {
+        self.state.lock().unwrap().token_for =
+            Some((client_info.to_string(), STANDARD.encode(adi_pb)));
+    }
+
+    pub fn requests(&self) -> Vec<Request> {
+        self.state.lock().unwrap().requests.clone()
     }
 
     /// The requests since the last call.
@@ -153,7 +169,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, tls: Arc<rustls::ServerCon
     let mut start = [0; 32];
     let length = stream.peek(&mut start).unwrap_or(0);
     if start[..length].starts_with(b"GET /v3/provisioning_session") {
-        return provisioning_session(stream);
+        return provisioning_session(stream, state);
     }
 
     let Some(request) = read_request(&mut stream) else {
@@ -188,7 +204,9 @@ fn read_request(stream: &mut impl Read) -> Option<Request> {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_lowercase(), value.trim().to_string()))
         .collect();
-    let length = headers.get("content-length").map_or(0, |n| n.parse().unwrap());
+    let length = headers
+        .get("content-length")
+        .map_or(0, |n| n.parse().unwrap());
     let mut body = vec![0; length];
     stream.read_exact(&mut body).ok()?;
     Some(Request {
@@ -222,23 +240,31 @@ fn anisette(request: &Request) -> Response {
             "client_info": "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
             "user_agent": "akd/1.0 CFNetwork/808.1.4",
         })),
-        "/v3/get_headers" => json(serde_json::json!({
-            "result": "Headers",
-            "X-Apple-I-MD-M": "bWFjaGluZQ==",
-            "X-Apple-I-MD": "cGFzc3dvcmQ=",
-            "X-Apple-I-MD-RINFO": "17106176",
-        })),
+        "/v3/get_headers" => {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            json(serde_json::json!({
+                "result": "Headers",
+                "X-Apple-I-MD-M": body["adi_pb"],
+                "X-Apple-I-MD": "cGFzc3dvcmQ=",
+                "X-Apple-I-MD-RINFO": "17106176",
+            }))
+        }
         path => panic!("unexpected request to the anisette server: {path}"),
     }
 }
 
-fn provisioning_session(stream: TcpStream) {
+fn provisioning_session(stream: TcpStream, state: &Mutex<State>) {
     let mut socket = tungstenite::accept(stream).unwrap();
+    let adi_pb = {
+        let mut state = state.lock().unwrap();
+        state.provisioned += 1;
+        format!("ADIB {}", state.provisioned)
+    };
     for message in [
         serde_json::json!({"result": "GiveIdentifier"}),
         serde_json::json!({"result": "GiveStartProvisioningData"}),
         serde_json::json!({"result": "GiveEndProvisioningData", "cpim": STANDARD.encode("cpim")}),
-        serde_json::json!({"result": "ProvisioningSuccess", "adi_pb": STANDARD.encode("ADIB new")}),
+        serde_json::json!({"result": "ProvisioningSuccess", "adi_pb": STANDARD.encode(adi_pb)}),
     ] {
         if socket.send(message.to_string().into()).is_err() || socket.read().is_err() {
             return;
@@ -253,7 +279,10 @@ fn xml(value: Dictionary) -> Response {
 }
 
 fn dictionary<const N: usize>(entries: [(&str, Value); N]) -> Dictionary {
-    entries.map(|(key, value)| (key.to_string(), value)).into_iter().collect()
+    entries
+        .map(|(key, value)| (key.to_string(), value))
+        .into_iter()
+        .collect()
 }
 
 fn status(ec: i64, em: &str) -> Dictionary {
@@ -300,7 +329,8 @@ fn apple(request: &Request, state: &mut State) -> Response {
                 return grandslam(status(-20970, message), Dictionary::new());
             }
             if state.devices.get(device) != Some(&request.identity()) {
-                let message = "This action could not be completed due to possible environment mismatch.";
+                let message =
+                    "This action could not be completed due to possible environment mismatch.";
                 return grandslam(status(-29004, message), Dictionary::new());
             }
             match request.what().as_str() {
@@ -336,19 +366,28 @@ fn apple(request: &Request, state: &mut State) -> Response {
         }
         ("POST", "/auth/verify/phone/securitycode") => {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            if body["securityCode"]["code"] != CODE || body["phoneNumber"]["id"].as_u64() != state.phone {
+            if body["securityCode"]["code"] != CODE
+                || body["phoneNumber"]["id"].as_u64() != state.phone
+            {
                 return (400, Vec::new());
             }
             state.second_factor = None;
             empty
         }
         ("POST", "/services/QH65B2/listTeams.action") => {
-            let signed_in = request.header("x-apple-gs-token") == APP_TOKEN
-                && state.token_for.as_deref() == Some(request.header("x-mme-client-info"));
+            let device = (
+                request.header("x-mme-client-info").to_string(),
+                request.header("x-apple-i-md-m").to_string(),
+            );
+            let signed_in =
+                request.header("x-apple-gs-token") == APP_TOKEN && state.token_for == Some(device);
             xml(dictionary([
                 ("creationTimestamp", "2026-12-27T00:00:00Z".into()),
                 ("resultCode", if signed_in { 0 } else { 1100 }.into()),
-                ("resultString", "Your session has expired. Please log in.".into()),
+                (
+                    "resultString",
+                    "Your session has expired. Please log in.".into(),
+                ),
                 ("userLocale", "en_US".into()),
                 ("protocolVersion", "QH65B2".into()),
                 ("responseId", "1".into()),
@@ -432,7 +471,10 @@ fn complete(body: &Dictionary, state: &mut State) -> Response {
 fn app_token(request: &Request, body: &Dictionary, state: &mut State) -> Response {
     let mut mac = Hmac::<Sha256>::new_from_slice(&SESSION_KEY).unwrap();
     mac.update(format!("apptokens{ADSID}{APP}").as_bytes());
-    assert_eq!(data(body, "checksum"), mac.finalize().into_bytes().as_slice());
+    assert_eq!(
+        data(body, "checksum"),
+        mac.finalize().into_bytes().as_slice()
+    );
 
     let token = dictionary([("token", APP_TOKEN.into())]);
     let tokens = dictionary([("t", dictionary([(APP, token.into())]).into())]);
@@ -443,6 +485,11 @@ fn app_token(request: &Request, body: &Dictionary, state: &mut State) -> Respons
         .encrypt_in_place(&iv.into(), b"XYZ", &mut encrypted)
         .unwrap();
     let encrypted = [b"XYZ", &iv[..], &encrypted].concat();
-    state.token_for = Some(request.header("x-mme-client-info").to_string());
+    let device = body.get("cpd").unwrap().as_dictionary().unwrap();
+    let machine_id = device.get("X-Apple-I-MD-M").unwrap().as_string().unwrap();
+    state.token_for = Some((
+        request.header("x-mme-client-info").to_string(),
+        machine_id.to_string(),
+    ));
     grandslam(status(0, ""), dictionary([("et", Value::Data(encrypted))]))
 }

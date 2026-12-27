@@ -10,7 +10,8 @@ mod apple;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use apple::{Apple, CODE, PASSWORD, USERNAME};
 use plist::{Dictionary, Value};
@@ -37,9 +38,8 @@ impl Plumesign {
         Plumesign { home, apple }
     }
 
-    /// Whether it succeeded, and its output.
-    fn run(&self, args: &[&str], input: &str) -> (bool, String) {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_plumesign"))
+    fn start(&self, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_plumesign"))
             .args(args)
             .env_clear()
             .env("HOME", &self.home)
@@ -51,7 +51,12 @@ impl Plumesign {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Whether it succeeded, and its output.
+    fn run(&self, args: &[&str], input: &str) -> (bool, String) {
+        let mut child = self.start(args);
         let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
         let output = child.wait_with_output().unwrap();
         let text = [output.stdout, output.stderr].concat();
@@ -71,6 +76,11 @@ impl Plumesign {
         let (success, output) = self.login(PASSWORD, "");
         assert!(success, "{output}");
         self.apple.take_requests()
+    }
+
+    fn assert_account_works(&self) {
+        let (success, output) = self.run(&["account", "teams"], "");
+        assert!(success, "{output}");
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -98,14 +108,34 @@ impl Plumesign {
         if let Some((client_info, user_agent)) = identity {
             state.insert("client_info".into(), client_info.into());
             state.insert("user_agent".into(), user_agent.into());
-            self.apple.provisioned(&device.to_string(), identity.unwrap());
+            self.apple
+                .provisioned(&device.to_string(), identity.unwrap());
         }
         std::fs::create_dir_all(self.state_file().parent().unwrap()).unwrap();
         plist::to_file_xml(self.state_file(), &state).unwrap();
     }
 
+    /// An account whose token works with that identity.
+    fn save_account(&self, identity: (&str, &str)) {
+        self.save_state(Some(identity));
+        self.apple.signed_in(identity.0, &self.adi_pb());
+        let accounts = serde_json::json!({
+            "selected_account": USERNAME,
+            "accounts": {USERNAME: {
+                "email": USERNAME, "first_name": "Some", "adsid": "1",
+                "xcode_gs_token": "xcode-token", "team_id": "",
+            }},
+        });
+        std::fs::write(self.file("accounts.json"), accounts.to_string()).unwrap();
+    }
+
     fn adi_pb(&self) -> Vec<u8> {
-        self.state().get("adi_pb").unwrap().as_data().unwrap().to_vec()
+        self.state()
+            .get("adi_pb")
+            .unwrap()
+            .as_data()
+            .unwrap()
+            .to_vec()
     }
 }
 
@@ -151,8 +181,7 @@ fn a_new_account_logs_in_as_one_device() {
     assert_eq!(accounts.permissions().mode() & 0o777, 0o600);
 
     // Later commands carry on as the same device.
-    let (success, output) = plumesign.run(&["account", "teams"], "");
-    assert!(success, "{output}");
+    plumesign.assert_account_works();
     let requests = plumesign.apple.take_requests();
     assert!(!requests.is_empty());
     for request in &requests {
@@ -238,9 +267,89 @@ fn a_saved_macos_identity_is_replaced_at_login() {
         let requests = plumesign.logs_in();
 
         assert_eq!(what(&requests)[..3], PROVISIONING);
-        assert_eq!(plumesign.adi_pb(), b"ADIB new");
-        plumesign.logs_in();
+        assert_eq!(plumesign.adi_pb(), b"ADIB 1");
+        plumesign.assert_account_works();
+        assert_eq!(what(&plumesign.logs_in()), PASSWORD_AND_TOKEN);
+        plumesign.assert_account_works();
     }
+}
+
+/// The saved token only works with the identity it was given to.
+#[test]
+fn a_login_that_fails_leaves_the_account_working() {
+    let plumesign = Plumesign::new(None);
+    plumesign.save_account(MACOS);
+    plumesign.assert_account_works();
+
+    let (success, _) = plumesign.login("wrong", "");
+    assert!(!success);
+    plumesign.assert_account_works();
+
+    // Apple may be wary of new devices, so the next try is the same one.
+    assert_eq!(what(&plumesign.logs_in()), PASSWORD_AND_TOKEN);
+    assert_eq!(plumesign.adi_pb(), b"ADIB 1");
+    plumesign.assert_account_works();
+}
+
+/// Accounts from before each had a state of its own share one.
+#[test]
+fn a_login_that_fails_leaves_an_account_with_the_shared_state_working() {
+    let plumesign = Plumesign::new(None);
+    plumesign.save_account(MAC_OS_X);
+    std::fs::rename(plumesign.state_file(), plumesign.file("state.plist")).unwrap();
+    plumesign.assert_account_works();
+
+    let (success, _) = plumesign.login("wrong", "");
+    assert!(!success);
+    plumesign.assert_account_works();
+
+    plumesign.logs_in();
+    plumesign.assert_account_works();
+    assert_eq!(plumesign.adi_pb(), b"ADIB 1");
+}
+
+/// atvloadly lists what a failed login leaves behind, so that it can be deleted.
+#[test]
+fn the_device_of_a_failed_login_can_be_removed() {
+    for has_shared_state in [false, true] {
+        let plumesign = Plumesign::new(None);
+        if has_shared_state {
+            plumesign.save_state(Some(MAC_OS_X));
+            std::fs::rename(plumesign.state_file(), plumesign.file("state.plist")).unwrap();
+        }
+        let (success, _) = plumesign.login("wrong", "");
+        assert!(!success);
+
+        let (_, list) = plumesign.run(&["anisette", "list"], "");
+        assert!(list.contains(USERNAME), "{list}");
+        let (success, output) = plumesign.run(&["anisette", "remove", "-u", USERNAME], "");
+        assert!(success, "{output}");
+
+        let (_, list) = plumesign.run(&["anisette", "list"], "");
+        assert!(!list.contains(USERNAME), "{list}");
+        assert_eq!(plumesign.file("state.plist").exists(), has_shared_state);
+    }
+}
+
+/// atvloadly kills plumesign when the login dialog is closed.
+#[test]
+fn a_login_that_is_killed_leaves_the_account_working() {
+    let plumesign = Plumesign::new(Some("trustedDeviceSecondaryAuth"));
+    plumesign.save_account(MACOS);
+
+    let mut login = plumesign.start(&["account", "login", "-u", USERNAME, "-p", PASSWORD]);
+    let start = Instant::now();
+    while !what(&plumesign.apple.requests()).contains(&"/auth".to_string()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no code was asked for"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    login.kill().unwrap();
+    login.wait().unwrap();
+
+    plumesign.assert_account_works();
 }
 
 /// atvloadly checks accounts in the background, so that can come first.
@@ -255,4 +364,19 @@ fn an_account_can_log_in_after_its_anisette_data_was_reset_and_used() {
     assert!(!success, "the token belongs to the device before the reset");
 
     plumesign.logs_in();
+    plumesign.assert_account_works();
+}
+
+#[test]
+fn a_reset_also_discards_the_device_of_a_failed_login() {
+    let plumesign = Plumesign::new(None);
+    plumesign.save_account(MACOS);
+    plumesign.login("wrong", "");
+
+    let (success, output) = plumesign.run(&["anisette", "reset", "-u", USERNAME], "");
+    assert!(success, "{output}");
+
+    assert_eq!(what(&plumesign.logs_in())[..3], PROVISIONING);
+    assert_eq!(plumesign.adi_pb(), b"ADIB 2");
+    plumesign.assert_account_works();
 }

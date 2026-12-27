@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use plume_core::{Error, write_private};
+use plume_core::{Error, keep_login_state, write_private};
 
-use crate::{GsaAccount, RefreshDevice};
+use crate::{GsaAccount, RefreshDevice, anisette_paths::account_dir};
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AccountStore {
@@ -90,17 +90,19 @@ impl AccountStore {
     }
 
     pub async fn accounts_add(&mut self, account: GsaAccount) -> Result<(), Error> {
-        let email = account.email().clone();
-        self.accounts.insert(email.clone(), account);
-        self.selected_account = Some(email);
-        self.save().await
+        self.accounts_add_sync(account)
     }
 
     pub fn accounts_add_sync(&mut self, account: GsaAccount) -> Result<(), Error> {
         let email = account.email().clone();
         self.accounts.insert(email.clone(), account);
-        self.selected_account = Some(email);
-        self.save_sync()
+        self.selected_account = Some(email.clone());
+        self.save_sync()?;
+
+        if let Some(data_root) = self.path.as_ref().and_then(|path| path.parent()) {
+            keep_login_state(&account_dir(data_root, &email))?;
+        }
+        Ok(())
     }
 
     pub async fn accounts_remove(&mut self, email: &str) -> Result<(), Error> {
@@ -244,6 +246,33 @@ mod tests {
             "token".to_string(),
             "TEAM".to_string(),
         )
+    }
+
+    #[test]
+    fn saving_an_account_keeps_the_state_of_its_login() {
+        let root = std::env::temp_dir().join(format!("plume-login-state-{}", std::process::id()));
+        let state = |email: &str, name: &str| account_dir(&root, email).join(name);
+        for email in ["user@example.com", "other@example.com"] {
+            std::fs::create_dir_all(account_dir(&root, email)).unwrap();
+            std::fs::write(state(email, "state.plist"), "old").unwrap();
+            std::fs::write(state(email, "login.plist"), "new").unwrap();
+        }
+
+        let path = Some(root.join("accounts.json"));
+        let mut store = AccountStore::load_sync(&path).unwrap();
+        store
+            .accounts_add_sync(account("User@Example.com"))
+            .unwrap();
+        // Without a login there is nothing to keep.
+        store
+            .accounts_add_sync(account("user@example.com"))
+            .unwrap();
+
+        let read = |email, name| std::fs::read_to_string(state(email, name)).ok();
+        assert_eq!(read("user@example.com", "state.plist").unwrap(), "new");
+        assert_eq!(read("user@example.com", "login.plist"), None);
+        assert_eq!(read("other@example.com", "state.plist").unwrap(), "old");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
