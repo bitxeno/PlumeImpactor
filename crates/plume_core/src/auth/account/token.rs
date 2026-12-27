@@ -11,7 +11,8 @@ use sha2::Sha256;
 
 use crate::auth::account::{check_error, parse_response};
 use crate::auth::{
-    Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT, RequestHeader,
+    APPLE_SERIAL_NUMBER, Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT,
+    RequestHeader,
 };
 
 impl Account {
@@ -40,6 +41,10 @@ impl Account {
         gsa_headers.insert(
             "X-MMe-Client-Info",
             HeaderValue::from_str(&valid_anisette.get_header("x-mme-client-info")?).unwrap(),
+        );
+        gsa_headers.insert(
+            "X-Apple-I-SRL-NO",
+            HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
 
         let header = RequestHeader {

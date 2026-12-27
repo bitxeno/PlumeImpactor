@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::Error;
 
-use crate::auth::Account;
 use crate::auth::anisette_data::{AnisetteData, normalize_client_info};
+use crate::auth::{APPLE_SERIAL_NUMBER, Account};
 use crate::developer::client_identity::{self, AccountIdentity};
 use crate::developer::qh::QHResponseMeta;
 use crate::developer::v1::V1ErrorResponse;
@@ -296,6 +296,10 @@ impl DeveloperSession {
         headers.insert(
             "X-Apple-GS-Token",
             HeaderValue::from_str(&self.xcode_gs_token).unwrap(),
+        );
+        headers.insert(
+            "X-Apple-I-SRL-NO",
+            HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
     }
 

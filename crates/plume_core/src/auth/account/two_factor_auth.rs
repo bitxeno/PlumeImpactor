@@ -4,7 +4,10 @@ use crate::Error;
 use base64::{Engine, engine::general_purpose};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::auth::{Account, AuthenticationExtras, LoginState, PhoneNumber, VerifyBody, VerifyCode};
+use crate::auth::{
+    APPLE_SERIAL_NUMBER, Account, AuthenticationExtras, LoginState, PhoneNumber, VerifyBody,
+    VerifyCode,
+};
 
 impl Account {
     pub async fn send_2fa_to_devices(&self) -> Result<LoginState, Error> {
@@ -166,6 +169,10 @@ impl Account {
         }
         headers.insert("User-Agent", HeaderValue::from_static("Xcode"));
         headers.insert("Accept-Language", HeaderValue::from_static("en-us"));
+        headers.insert(
+            "X-Apple-I-SRL-NO",
+            HeaderValue::from_static(APPLE_SERIAL_NUMBER),
+        );
         headers.append(
             "X-Apple-Identity-Token",
             HeaderValue::from_str(&identity_token).unwrap(),

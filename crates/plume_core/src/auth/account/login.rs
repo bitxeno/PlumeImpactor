@@ -9,9 +9,9 @@ use crate::Error;
 use crate::auth::account::{check_error, parse_response};
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
-    Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody,
-    LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod,
-    TwoFactorRequest,
+    APPLE_SERIAL_NUMBER, Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT,
+    InitRequest, InitRequestBody, LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction,
+    TwoFactorMethod, TwoFactorRequest,
 };
 
 /// Password hashing protocols advertised to GrandSlam in `ps`.  The server
@@ -49,6 +49,7 @@ fn login_exchange_headers(client_info: &str) -> HeaderMap {
         "X-Apple-Client-App-Name",
         HeaderValue::from_static(LOGIN_CLIENT_APP_NAME),
     );
+    headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static(APPLE_SERIAL_NUMBER));
     headers
 }
 
@@ -410,5 +411,6 @@ mod tests {
             "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
         );
         assert_eq!(headers.get("x-mme-client-info").unwrap(), "client-info");
+        assert_eq!(headers.get("x-apple-i-srl-no").unwrap(), "C02000000000");
     }
 }
