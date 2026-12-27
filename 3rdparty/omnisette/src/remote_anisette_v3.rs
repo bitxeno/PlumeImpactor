@@ -18,7 +18,9 @@ use std::fmt::Write;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
-use crate::{anisette_headers_provider::AnisetteHeadersProvider, AnisetteError};
+use crate::{
+    anisette_headers_provider::AnisetteHeadersProvider, AnisetteError, APPLE_SERIAL_NUMBER,
+};
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, AnisetteError> {
     let buf = plist_to_buf(value)?;
@@ -100,18 +102,51 @@ pub const DEFAULT_CLIENT_INFO: &str =
     "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const DEFAULT_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 
-/// Identity used to provision and log in when the anisette server advertises
-/// one whose OS is written `macOS`.
+/// Legacy replacement identity used when the anisette server advertises an
+/// OS written as `macOS`. Keep this pair for existing account behavior.
 ///
 /// Apple answers SRP init with HTTP 503 when `X-Mme-Client-Info` writes the
 /// OS as `macOS`, and accepts `Mac OS X`.  mac-ani.jkcoxson.com started
 /// advertising `<Mac15,7> <macOS;27.0;26A5378j>` in December 2026, so every
-/// new login through it failed (bitxeno/atvloadly#340).  This is the pair the
-/// reporter of that issue logged in and signed with.  The User-Agent belongs
-/// to the identity, so the two are always swapped together.
+/// new login through it failed (bitxeno/atvloadly#340). This pair remains
+/// unchanged for states outside the new-login path.
 pub const MAC_OS_X_CLIENT_INFO: &str =
     "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const MAC_OS_X_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
+/// Identity currently accepted by Apple for brand-new GrandSlam login states.
+/// Keep it separate from [`MAC_OS_X_CLIENT_INFO`] so changing the new-login
+/// profile cannot change provisioning behavior for saved accounts.
+pub const NEW_LOGIN_CLIENT_INFO: &str =
+    "<MacBookPro17,1> <Mac OS X;26.2.2;25C56> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const NEW_LOGIN_USER_AGENT: &str = MAC_OS_X_USER_AGENT;
+pub const NEW_LOGIN_XCODE_VERSION: &str = "27.0 (27A5218g)";
+pub const NEW_LOGIN_APP_INFO: &str = "com.apple.gs.xcode.auth";
+
+/// Request-header profile assembled for an account with its own anisette
+/// state. The identity pair itself is stored once in the state's
+/// `client_info` / `user_agent` fields.
+///
+/// `xcode_version` and `app_info` are client software headers, not anisette
+/// identity, so they intentionally follow the current defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestProfile {
+    pub client_info: String,
+    pub user_agent: String,
+    pub xcode_version: String,
+    pub app_info: String,
+}
+
+impl Default for RequestProfile {
+    fn default() -> Self {
+        RequestProfile {
+            client_info: NEW_LOGIN_CLIENT_INFO.to_string(),
+            user_agent: NEW_LOGIN_USER_AGENT.to_string(),
+            xcode_version: NEW_LOGIN_XCODE_VERSION.to_string(),
+            app_info: NEW_LOGIN_APP_INFO.to_string(),
+        }
+    }
+}
 
 /// True when `client_info` writes the OS as `macOS`, which Apple refuses at
 /// login.  The OS is the second `<...>` component.
@@ -146,6 +181,22 @@ fn provisioning_identity(info: AnisetteClientInfo) -> AnisetteClientInfo {
 /// login of the account fail the same way.
 fn keeps_recorded_identity(state: &AnisetteState, login_mode: bool) -> bool {
     state.has_recorded_identity() && !(login_mode && writes_os_as_macos(state.identity().0))
+}
+
+/// Whether a login should use the fixed Mac OS X identity instead of adopting
+/// the anisette server's advertised one.
+///
+/// Only a brand-new login state (no `adi_pb` and no recorded identity) opts
+/// in to provisioning the fixed identity. Existing accounts keep their
+/// recorded `adi_pb`/identity; accounts with their own state file use the
+/// matching request-header profile separately, while legacy shared/local
+/// states keep their old behavior.
+fn uses_login_identity_override(
+    state: &AnisetteState,
+    login_mode: bool,
+    account_scoped: bool,
+) -> bool {
+    login_mode && account_scoped && !state.is_provisioned() && !state.has_recorded_identity()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,6 +270,17 @@ impl AnisetteState {
     /// Associate this state with an account email.
     pub fn set_email(&mut self, email: String) {
         self.email = Some(email);
+    }
+
+    /// Header profile assembled from this state's recorded identity pair.
+    pub fn request_profile(&self) -> RequestProfile {
+        let (client_info, user_agent) = self.identity();
+        RequestProfile {
+            client_info: client_info.to_string(),
+            user_agent: user_agent.to_string(),
+            xcode_version: NEW_LOGIN_XCODE_VERSION.to_string(),
+            app_info: NEW_LOGIN_APP_INFO.to_string(),
+        }
     }
 
     /// True for states written by versions that did not track identity.
@@ -703,10 +765,11 @@ impl AnisetteClient {
         builder: RequestBuilder,
         client_info: &str,
         user_agent: &str,
+        profile: Option<&RequestProfile>,
     ) -> RequestBuilder {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
-        builder
+        let builder = builder
             .header("X-Mme-Client-Info", client_info)
             .header("User-Agent", user_agent)
             .header("Content-Type", "text/x-xml-plist")
@@ -714,7 +777,20 @@ impl AnisetteClient {
             .header("X-Mme-Device-Id", state.device_id())
             .header("X-Apple-I-Client-Time", dt.format("%+").to_string())
             .header("X-Apple-I-TimeZone", "UTC")
-            .header("X-Apple-Locale", "en_US")
+            .header("X-Apple-Locale", "en_US");
+
+        if let Some(profile) = profile {
+            builder
+                .header("Accept", "text/x-xml-plist")
+                .header("X-Apple-Client-App-Name", "Xcode")
+                .header("X-Apple-I-Client-Bundle-Id", "com.apple.dt.Xcode")
+                .header("X-Xcode-Version", profile.xcode_version.as_str())
+                .header("X-Apple-App-Info", profile.app_info.as_str())
+                .header("X-Apple-I-SRL-NO", APPLE_SERIAL_NUMBER)
+                .header("Connection", "close")
+        } else {
+            builder
+        }
     }
 
     pub async fn get_headers(&self, state: &AnisetteState) -> Result<AnisetteData, AnisetteError> {
@@ -778,13 +854,15 @@ impl AnisetteClient {
     /// Provision a new `adi_pb` using `client_info`/`user_agent`.
     ///
     /// The identity is baked into the resulting `adi_pb`, so callers must pass
-    /// the identity the account's token was issued with.  Logging in uses the
-    /// server identity; refreshing reuses the stored one.
+    /// the identity the account's token was issued with.  A brand-new login
+    /// uses the fixed new-login profile; other logins use the server identity
+    /// and refreshing reuses the stored one.
     pub async fn provision(
         &self,
         state: &mut AnisetteState,
         client_info: &str,
         user_agent: &str,
+        profile: Option<&RequestProfile>,
     ) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
 
@@ -793,8 +871,17 @@ impl AnisetteClient {
             .build_apple_request(
                 &state,
                 http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
-                LOOKUP_CLIENT_INFO,
-                AKD_USER_AGENT,
+                if profile.is_some() {
+                    client_info
+                } else {
+                    LOOKUP_CLIENT_INFO
+                },
+                if profile.is_some() {
+                    user_agent
+                } else {
+                    AKD_USER_AGENT
+                },
+                profile,
             )
             .send()
             .await?;
@@ -874,6 +961,7 @@ impl AnisetteClient {
                                 http_client.post(&start_provisioning_url),
                                 client_info,
                                 user_agent,
+                                profile,
                             )
                             .body(plist_to_string(&body_data)?)
                             .send()
@@ -904,6 +992,7 @@ impl AnisetteClient {
                                 http_client.post(&end_provisioning_url),
                                 client_info,
                                 user_agent,
+                                profile,
                             )
                             .body(plist_to_string(&body_data)?)
                             .send()
@@ -1008,6 +1097,10 @@ pub struct RemoteAnisetteProviderV3 {
     legacy_server_url: Option<String>,
     /// Email for the account-scoped state file, if available.
     account_email: Option<String>,
+    /// True when state was loaded from or written to this account's own
+    /// `state.plist`. Only such accounts use the new request-header profile;
+    /// legacy shared/local states keep their old behavior.
+    owns_state: bool,
 }
 
 impl RemoteAnisetteProviderV3 {
@@ -1061,6 +1154,7 @@ impl RemoteAnisetteProviderV3 {
             legacy_root,
             legacy_server_url,
             account_email,
+            owns_state: false,
         }
     }
 
@@ -1071,9 +1165,11 @@ impl RemoteAnisetteProviderV3 {
     /// (`identifier` + `adi.pb`).  Legacy files are read only and never
     /// rewritten, so downgrading keeps working.
     fn load_state(&mut self) -> Result<(), AnisetteError> {
+        self.owns_state = false;
         let own = self.configuration_path.join("state.plist");
         if let Ok(state) = plist::from_file::<_, AnisetteState>(&own) {
             self.state = Some(state);
+            self.owns_state = true;
             return Ok(());
         }
 
@@ -1134,10 +1230,22 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             (ci.to_string(), ua.to_string())
         };
 
-        let (needs_provision, identity) = {
+        let (needs_provision, identity, profile) = {
             let state = self.state.as_ref().unwrap();
             let has_adi = state.is_provisioned();
             let keep_identity = keeps_recorded_identity(state, self.login_mode);
+            let use_login_override =
+                uses_login_identity_override(state, self.login_mode, self.account_scoped);
+            // Any account with its own state uses the new request profile.
+            // Its identity stays the recorded pair; only a brand-new login
+            // picks up the current default pair.
+            let profile = if use_login_override {
+                Some(RequestProfile::default())
+            } else if self.owns_state {
+                Some(state.request_profile())
+            } else {
+                None
+            };
 
             // An account that already has a working `adi_pb` keeps it, on
             // login as well as on refresh.  Provisioning happens only when
@@ -1145,21 +1253,25 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             // identity (no recorded identity, or one that writes macOS).
             let needs_provision = !has_adi || (self.login_mode && !keep_identity);
 
-            let identity = if keep_identity {
+            let identity = if let Some(profile) = &profile {
+                (profile.client_info.clone(), profile.user_agent.clone())
+            } else if keep_identity {
                 let (ci, ua) = state.identity();
                 (ci.to_string(), ua.to_string())
             } else {
-                // A brand-new state, a login, or a state Apple refuses at
-                // login uses the identity advertised by this server.
+                // A shared/legacy state being provisioned still adopts the
+                // identity advertised by this server.
                 (server_client_info, server_user_agent)
             };
-            (needs_provision, identity)
+            (needs_provision, identity, profile)
         };
 
         if needs_provision {
             let client = self.client.as_ref().unwrap();
             let state = self.state.as_mut().unwrap();
-            client.provision(state, &identity.0, &identity.1).await?;
+            client
+                .provision(state, &identity.0, &identity.1, profile.as_ref())
+                .await?;
             self.persist_state()?;
         }
 
@@ -1168,6 +1280,14 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         // explicit `plumesign anisette reset` action.
         let data = self.get_headers_from_state().await?;
         Ok(data.get_headers(self.serial.clone()))
+    }
+
+    fn request_profile(&self) -> Option<RequestProfile> {
+        if !self.owns_state {
+            return None;
+        }
+        let state = self.state.as_ref()?;
+        Some(state.request_profile())
     }
 }
 
@@ -1234,6 +1354,7 @@ impl RemoteAnisetteProviderV3 {
                 state.email = Some(email.clone());
             }
             plist::to_file_xml(self.configuration_path.join("state.plist"), state)?;
+            self.owns_state = true;
         }
         Ok(())
     }
@@ -1401,6 +1522,193 @@ mod tests {
         assert!(!super::keeps_recorded_identity(&state, true));
         assert!(!super::keeps_recorded_identity(&state, false));
         assert_eq!(state.identity().0, super::DEFAULT_CLIENT_INFO);
+    }
+
+    #[test]
+    fn fixed_identity_is_only_selected_for_a_brand_new_account_login() {
+        let fresh = super::AnisetteState::new();
+        assert!(super::uses_login_identity_override(&fresh, true, true));
+        assert!(!super::uses_login_identity_override(&fresh, false, true));
+        assert!(!super::uses_login_identity_override(&fresh, true, false));
+
+        let mut recorded_android = super::AnisetteState::new();
+        recorded_android.set_identity(
+            crate::adi_proxy::LEGACY_CLIENT_INFO_HEADER.into(),
+            "legacy-android-agent".into(),
+        );
+        recorded_android.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(!super::uses_login_identity_override(
+            &recorded_android,
+            true,
+            true
+        ));
+
+        let mut existing_mac = super::AnisetteState::new();
+        existing_mac.set_identity(
+            super::MAC_OS_X_CLIENT_INFO.into(),
+            super::MAC_OS_X_USER_AGENT.into(),
+        );
+        existing_mac.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(!super::uses_login_identity_override(&existing_mac, true, true));
+    }
+
+    #[test]
+    fn own_state_uses_recorded_identity_in_new_profile_after_reload() -> Result<(), AnisetteError> {
+        let root = std::env::temp_dir().join(format!("omnisette-{}", Uuid::new_v4()));
+        let account_dir = root.join("anisette").join("account-hash");
+        std::fs::create_dir_all(&account_dir)?;
+
+        let old_client_info =
+            "<MacBookPro17,1> <Mac OS X;25.1.1;24A000> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let mut state = super::AnisetteState::new();
+        state.set_identity(old_client_info.to_string(), "old-paired-agent".to_string());
+        state.set_adi_pb_for_test(vec![1, 2, 3]);
+        let state_path = account_dir.join("state.plist");
+        plist::to_file_xml(&state_path, &state)?;
+        let original = std::fs::read(&state_path)?;
+
+        for login_mode in [false, true] {
+            let mut provider = RemoteAnisetteProviderV3::with_account_email(
+                DEFAULT_ANISETTE_URL_V3.to_string(),
+                account_dir.clone(),
+                "0".to_string(),
+                login_mode,
+                Some(root.clone()),
+                None,
+                Some("user@example.com".to_string()),
+            );
+            provider.load_state()?;
+            let profile = provider.request_profile().expect("profile persisted");
+            assert_eq!(profile.client_info, old_client_info);
+            assert_eq!(profile.user_agent, "old-paired-agent");
+            assert_eq!(profile.xcode_version, super::NEW_LOGIN_XCODE_VERSION);
+            assert_eq!(profile.app_info, super::NEW_LOGIN_APP_INFO);
+        }
+
+        assert_eq!(std::fs::read(&state_path)?, original);
+        let saved: super::AnisetteState = plist::from_file(&state_path)?;
+        let plist = plist::to_value(&saved)?;
+        let dict = plist.as_dictionary().expect("state is a dictionary");
+        assert!(!dict.contains_key("new_login_profile"));
+        assert!(!dict.contains_key("request_profile"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn own_state_without_recorded_identity_uses_identity_fallback() -> Result<(), AnisetteError> {
+        let root = std::env::temp_dir().join(format!("omnisette-{}", Uuid::new_v4()));
+        let account_dir = root.join("anisette").join("account-hash");
+        std::fs::create_dir_all(&account_dir)?;
+
+        let mut state = super::AnisetteState::new();
+        state.set_adi_pb_for_test(vec![1, 2, 3]);
+        plist::to_file_xml(account_dir.join("state.plist"), &state)?;
+
+        let mut provider = RemoteAnisetteProviderV3::with_account_email(
+            DEFAULT_ANISETTE_URL_V3.to_string(),
+            account_dir,
+            "0".to_string(),
+            false,
+            Some(root.clone()),
+            None,
+            None,
+        );
+        provider.load_state()?;
+        let profile = provider.request_profile().expect("own state profile");
+        assert_eq!(profile.client_info, super::DEFAULT_CLIENT_INFO);
+        assert_eq!(profile.user_agent, super::DEFAULT_USER_AGENT);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_shared_state_without_own_state_keeps_old_identity() -> Result<(), AnisetteError> {
+        let root = std::env::temp_dir().join(format!("omnisette-{}", Uuid::new_v4()));
+        let account_dir = root.join("anisette").join("account-hash");
+        std::fs::create_dir_all(&account_dir)?;
+
+        // The account directory exists but has no state of its own: the
+        // provider still falls back to the legacy shared `state.plist`.
+        let mut shared = super::AnisetteState::new();
+        shared.set_identity(
+            super::MAC_OS_X_CLIENT_INFO.to_string(),
+            super::MAC_OS_X_USER_AGENT.to_string(),
+        );
+        shared.set_adi_pb_for_test(vec![1, 2, 3]);
+        plist::to_file_xml(root.join("state.plist"), &shared)?;
+
+        let mut provider = RemoteAnisetteProviderV3::with_account_email(
+            DEFAULT_ANISETTE_URL_V3.to_string(),
+            account_dir,
+            "0".to_string(),
+            false,
+            Some(root.clone()),
+            None,
+            None,
+        );
+        provider.load_state()?;
+        assert_eq!(provider.request_profile(), None);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn xcode_provisioning_headers_are_limited_to_new_login_identity() {
+        let client = super::AnisetteClient {
+            client_info: super::AnisetteClientInfo {
+                client_info: super::NEW_LOGIN_CLIENT_INFO.into(),
+                user_agent: super::NEW_LOGIN_USER_AGENT.into(),
+            },
+            url: "https://ani.example.test".into(),
+        };
+        let state = super::AnisetteState::new();
+        let http = reqwest::Client::new();
+
+        let profile = super::RequestProfile::default();
+        let request = client
+            .build_apple_request(
+                &state,
+                http.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
+                super::NEW_LOGIN_CLIENT_INFO,
+                super::NEW_LOGIN_USER_AGENT,
+                Some(&profile),
+            )
+            .build()
+            .unwrap();
+        let headers = request.headers();
+        assert_eq!(headers.get("x-apple-client-app-name").unwrap(), "Xcode");
+        assert_eq!(
+            headers.get("x-apple-i-client-bundle-id").unwrap(),
+            "com.apple.dt.Xcode"
+        );
+        assert_eq!(
+            headers.get("x-apple-i-srl-no").unwrap(),
+            crate::APPLE_SERIAL_NUMBER
+        );
+        assert_eq!(
+            headers.get("x-xcode-version").unwrap(),
+            profile.xcode_version.as_str()
+        );
+
+        let legacy_request = client
+            .build_apple_request(
+                &state,
+                http.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
+                super::LOOKUP_CLIENT_INFO,
+                super::AKD_USER_AGENT,
+                None,
+            )
+            .build()
+            .unwrap();
+        assert!(legacy_request
+            .headers()
+            .get("x-apple-client-app-name")
+            .is_none());
+        assert!(legacy_request.headers().get("x-apple-i-srl-no").is_none());
     }
 
     #[test]

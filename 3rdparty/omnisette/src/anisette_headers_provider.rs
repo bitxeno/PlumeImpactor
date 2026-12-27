@@ -17,6 +17,14 @@ pub trait AnisetteHeadersProvider: Send + Sync {
         Ok(self.normalize_headers(headers))
     }
 
+    /// Persisted request-header profile for an account with independent
+    /// anisette state. Local/legacy providers leave this unset so callers can
+    /// keep their historical defaults.
+    #[cfg(feature = "remote-anisette-v3")]
+    fn request_profile(&self) -> Option<crate::remote_anisette_v3::RequestProfile> {
+        None
+    }
+
     /// Normalizes headers to ensure that all the required headers are given.
     fn normalize_headers(
         &mut self,

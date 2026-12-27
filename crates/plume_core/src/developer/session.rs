@@ -319,6 +319,7 @@ impl DeveloperSession {
         if let Ok(locale) = valid_anisette.get_header("x-apple-locale") {
             headers.insert("X-Apple-Locale", HeaderValue::from_str(&locale).unwrap());
         }
+        valid_anisette.apply_new_login_headers(headers);
         Ok(())
     }
 

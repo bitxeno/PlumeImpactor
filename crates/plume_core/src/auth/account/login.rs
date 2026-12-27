@@ -1,4 +1,5 @@
 use omnisette::AnisetteConfiguration;
+use omnisette::remote_anisette_v3::RequestProfile;
 use plist::{Dictionary, Value};
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
@@ -29,7 +30,7 @@ const S2K_FO: &str = "s2k_fo";
 const LOGIN_CLIENT_BUNDLE_ID: &str = "com.apple.dt.Xcode";
 const LOGIN_CLIENT_APP_NAME: &str = "Xcode";
 
-fn login_exchange_headers(client_info: &str) -> HeaderMap {
+fn login_exchange_headers(client_info: &str, profile: Option<&RequestProfile>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
     headers.insert("Accept", HeaderValue::from_static("*/*"));
@@ -50,6 +51,22 @@ fn login_exchange_headers(client_info: &str) -> HeaderMap {
         HeaderValue::from_static(LOGIN_CLIENT_APP_NAME),
     );
     headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static(APPLE_SERIAL_NUMBER));
+    if let Some(profile) = profile {
+        headers.insert(
+            "User-Agent",
+            HeaderValue::from_str(&profile.user_agent).expect("request profile User-Agent is valid"),
+        );
+        headers.insert(
+            "X-Xcode-Version",
+            HeaderValue::from_str(&profile.xcode_version)
+                .expect("request profile Xcode version is valid"),
+        );
+        headers.insert(
+            "X-Apple-App-Info",
+            HeaderValue::from_str(&profile.app_info).expect("request profile App-Info is valid"),
+        );
+        headers.insert("Connection", HeaderValue::from_static("close"));
+    }
     headers
 }
 
@@ -106,9 +123,9 @@ impl Account {
         tfa_closure: impl Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
         config: AnisetteConfiguration,
     ) -> Result<Account, Error> {
-        // Login always provisions a fresh `adi_pb` with the identity the
-        // anisette server currently advertises.  The resulting token is bound
-        // to that identity; refreshes then keep using it.
+        // Login keeps a reusable account state; a brand-new per-account state
+        // is provisioned with the fixed login identity. The resulting token is
+        // bound to that identity, which later requests keep using.
         let anisette = AnisetteData::new_for_login(config).await?;
         Account::login_with_anisette(appleid_closure, tfa_closure, anisette).await
     }
@@ -227,7 +244,10 @@ impl Account {
 
         let anisette = self.get_anisette().await?;
 
-        let mut gsa_headers = login_exchange_headers(&anisette.get_header("x-mme-client-info")?);
+        let mut gsa_headers = login_exchange_headers(
+            &anisette.get_header("x-mme-client-info")?,
+            anisette.request_profile(),
+        );
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -380,6 +400,7 @@ mod tests {
     fn login_exchange_headers_identify_the_client() {
         let headers = login_exchange_headers(
             "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+            None,
         );
 
         assert_eq!(
@@ -402,7 +423,7 @@ mod tests {
 
     #[test]
     fn login_exchange_headers_keep_existing_headers() {
-        let headers = login_exchange_headers("client-info");
+        let headers = login_exchange_headers("client-info", None);
 
         assert_eq!(headers.get("content-type").unwrap(), "text/x-xml-plist");
         assert_eq!(headers.get("accept").unwrap(), "*/*");
@@ -412,5 +433,28 @@ mod tests {
         );
         assert_eq!(headers.get("x-mme-client-info").unwrap(), "client-info");
         assert_eq!(headers.get("x-apple-i-srl-no").unwrap(), "C02000000000");
+    }
+
+    #[test]
+    fn new_login_exchange_uses_the_paired_xcode_environment() {
+        let profile = RequestProfile::default();
+        let headers = login_exchange_headers(
+            "<MacBookPro17,1> <Mac OS X;26.2.2;25C56> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+            Some(&profile),
+        );
+
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            profile.user_agent.as_str()
+        );
+        assert_eq!(
+            headers.get("x-xcode-version").unwrap(),
+            profile.xcode_version.as_str()
+        );
+        assert_eq!(
+            headers.get("x-apple-app-info").unwrap(),
+            profile.app_info.as_str()
+        );
+        assert_eq!(headers.get("connection").unwrap(), "close");
     }
 }

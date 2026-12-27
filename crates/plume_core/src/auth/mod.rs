@@ -16,7 +16,7 @@ const GSA_ENDPOINT: &str = "https://gsa.apple.com/grandslam/GsService2";
 /// Apple rejects -29004 when this header is missing or does not look like a
 /// Mac serial number; the value matches the one used by the anisette provider
 /// identity that provisions the account's `adi_pb`.
-pub(crate) const APPLE_SERIAL_NUMBER: &str = "C02000000000";
+pub(crate) const APPLE_SERIAL_NUMBER: &str = omnisette::APPLE_SERIAL_NUMBER;
 
 #[derive(Debug, Clone)]
 pub struct Account {

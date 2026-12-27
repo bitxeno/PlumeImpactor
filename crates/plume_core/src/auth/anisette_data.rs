@@ -13,9 +13,12 @@ use zip::ZipArchive;
 
 #[cfg(target_os = "linux")]
 use omnisette::AnisetteError;
+use omnisette::remote_anisette_v3::RequestProfile;
 use omnisette::{AnisetteConfiguration, AnisetteHeaders};
+use reqwest::header::{HeaderMap, HeaderValue};
 
 use crate::Error;
+use crate::auth::APPLE_SERIAL_NUMBER;
 
 const AUTHKIT_CLIENT_INFO: &str = "com.apple.AuthKit/1 (com.apple.akd/1.0)";
 
@@ -39,32 +42,38 @@ pub struct AnisetteData {
     pub generated_at: SystemTime,
     pub config: AnisetteConfiguration,
     client_info_override: Option<String>,
+    request_profile: Option<RequestProfile>,
 }
 
 impl AnisetteData {
     pub async fn new(config: AnisetteConfiguration) -> Result<Self, Error> {
         let mut b = AnisetteHeaders::get_anisette_headers_provider(config.clone())?;
         let base_headers = b.provider.get_authentication_headers().await?;
+        let request_profile = b.provider.request_profile();
 
         Ok(AnisetteData {
             base_headers,
             generated_at: SystemTime::now(),
             config,
             client_info_override: None,
+            request_profile,
         })
     }
 
-    /// Used by login: provisions a fresh `adi_pb` with the current server
-    /// identity instead of reusing the account's existing state.
+    /// Used by login. A brand-new per-account state is provisioned with the
+    /// fixed login identity; a saved state keeps its recorded identity and
+    /// recovers the paired request headers from that state.
     pub async fn new_for_login(config: AnisetteConfiguration) -> Result<Self, Error> {
         let mut b = AnisetteHeaders::get_login_anisette_headers_provider(config.clone())?;
         let base_headers = b.provider.get_authentication_headers().await?;
+        let request_profile = b.provider.request_profile();
 
         Ok(AnisetteData {
             base_headers,
             generated_at: SystemTime::now(),
             config,
             client_info_override: None,
+            request_profile,
         })
     }
 
@@ -73,6 +82,9 @@ impl AnisetteData {
     }
 
     pub(crate) fn effective_client_info(&self) -> Option<String> {
+        if let Some(profile) = &self.request_profile {
+            return Some(normalize_client_info(&profile.client_info));
+        }
         self.client_info_override
             .as_deref()
             .or_else(|| {
@@ -81,6 +93,46 @@ impl AnisetteData {
                     .map(String::as_str)
             })
             .map(normalize_client_info)
+    }
+
+    /// User-Agent from the account's persisted request profile. Legacy
+    /// providers and shared/legacy states return None so their existing
+    /// request behavior is preserved.
+    pub fn effective_user_agent(&self) -> Option<&str> {
+        self.request_profile
+            .as_ref()
+            .map(|profile| profile.user_agent.as_str())
+    }
+
+    pub fn request_profile(&self) -> Option<&RequestProfile> {
+        self.request_profile.as_ref()
+    }
+
+    /// Add the remaining Xcode identity headers only when the account has a
+    /// persisted request profile. Legacy shared and local SSC/Android requests
+    /// keep their prior header set.
+    pub fn apply_new_login_headers(&self, headers: &mut HeaderMap) {
+        let Some(profile) = &self.request_profile else {
+            return;
+        };
+        headers.insert(
+            "User-Agent",
+            HeaderValue::from_str(&profile.user_agent).expect("request profile User-Agent is valid"),
+        );
+        headers.insert(
+            "X-Xcode-Version",
+            HeaderValue::from_str(&profile.xcode_version)
+                .expect("request profile Xcode version is valid"),
+        );
+        headers.insert(
+            "X-Apple-App-Info",
+            HeaderValue::from_str(&profile.app_info).expect("request profile App-Info is valid"),
+        );
+        headers.insert("Connection", HeaderValue::from_static("close"));
+        headers.insert(
+            "X-Apple-I-SRL-NO",
+            HeaderValue::from_static(APPLE_SERIAL_NUMBER),
+        );
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -113,14 +165,16 @@ impl AnisetteData {
         let old_client_info = headers.remove("X-Mme-Client-Info");
 
         if client_info {
-            let client_info = match self
-                .client_info_override
-                .as_deref()
-                .or(old_client_info.as_deref())
-            {
-                Some(v) => normalize_client_info(v),
-                None => {
-                    return headers;
+            let client_info = if let Some(profile) = &self.request_profile {
+                normalize_client_info(&profile.client_info)
+            } else {
+                match self
+                    .client_info_override
+                    .as_deref()
+                    .or(old_client_info.as_deref())
+                {
+                    Some(v) => normalize_client_info(v),
+                    None => return headers,
                 }
             };
             headers.insert("X-Mme-Client-Info".to_owned(), client_info);
@@ -142,6 +196,10 @@ impl AnisetteData {
             headers.insert("prkgen".to_owned(), "true".to_owned());
             headers.insert("svct".to_owned(), "iCloud".to_owned());
             headers.insert("capp".to_owned(), "Xcode".to_owned());
+            if self.request_profile.is_some() {
+                headers.insert("loc".to_owned(), "en_US".to_owned());
+                headers.remove("X-Apple-I-SRL-NO");
+            }
         }
 
         headers
@@ -185,6 +243,7 @@ mod tests {
             generated_at: SystemTime::now(),
             config: AnisetteConfiguration::new(),
             client_info_override: None,
+            request_profile: None,
         }
     }
 
@@ -228,6 +287,98 @@ mod tests {
             Some("Xcode")
         );
         assert!(data.generate_headers(false, true, false).get("capp").is_none());
+    }
+
+    #[test]
+    fn new_login_headers_are_opt_in_and_keep_the_paired_user_agent() {
+        let mut data = data_with_client_info(CLIENT_INFO_HEADER);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("User-Agent", HeaderValue::from_static("old-agent"));
+
+        data.apply_new_login_headers(&mut headers);
+        assert_eq!(headers.get("user-agent").unwrap(), "old-agent");
+        assert!(headers.get("x-xcode-version").is_none());
+
+        let profile = RequestProfile::default();
+        data.request_profile = Some(profile.clone());
+        data.apply_new_login_headers(&mut headers);
+        assert_eq!(headers.get("user-agent").unwrap(), profile.user_agent.as_str());
+        assert_eq!(
+            headers.get("x-xcode-version").unwrap(),
+            profile.xcode_version.as_str()
+        );
+        assert_eq!(headers.get("x-apple-app-info").unwrap(), profile.app_info.as_str());
+        assert_eq!(headers.get("connection").unwrap(), "close");
+    }
+
+    #[test]
+    fn new_login_profile_forces_fixed_client_info_over_stored_candidate() {
+        let mut data = data_with_client_info(CLIENT_INFO_HEADER);
+        data.set_client_info_override(Some(LEGACY_CLIENT_INFO_HEADER.to_string()));
+        assert_eq!(
+            data.effective_client_info().unwrap(),
+            "<Pixel 7> <Android;14;UQ1A.240205.002> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+
+        let profile = RequestProfile::default();
+        data.request_profile = Some(profile.clone());
+        let fixed = normalize_client_info(&profile.client_info);
+        assert_eq!(data.effective_client_info().as_deref(), Some(fixed.as_str()));
+        assert_eq!(
+            data.generate_headers(false, true, true)
+                .get("X-Mme-Client-Info")
+                .map(String::as_str),
+            Some(fixed.as_str())
+        );
+    }
+
+    #[test]
+    fn new_login_cpd_uses_xcode_locale_and_omits_serial() {
+        let mut data = data_with_client_info(CLIENT_INFO_HEADER);
+        data.base_headers
+            .insert("X-Apple-I-SRL-NO".into(), "0".into());
+
+        let legacy = data.to_plist(true, true, false);
+        assert_eq!(
+            legacy.get("X-Apple-I-SRL-NO").unwrap().as_string(),
+            Some("0")
+        );
+
+        data.request_profile = Some(RequestProfile::default());
+        let fresh = data.to_plist(true, true, false);
+        assert_eq!(fresh.get("loc").unwrap().as_string(), Some("en_US"));
+        assert_eq!(fresh.get("capp").unwrap().as_string(), Some("Xcode"));
+        assert!(fresh.get("X-Apple-I-SRL-NO").is_none());
+    }
+
+    #[test]
+    fn persisted_request_profile_is_used_after_defaults_change() {
+        let old_profile = RequestProfile {
+            client_info: "<MacBookPro17,1> <Mac OS X;26.2.2;25C56> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                .into(),
+            user_agent: "old-paired-agent".into(),
+            xcode_version: "26.0 (26A0000a)".into(),
+            app_info: "com.apple.gs.old-xcode.auth".into(),
+        };
+        let mut data = data_with_client_info(CLIENT_INFO_HEADER);
+        data.request_profile = Some(old_profile.clone());
+
+        let headers = data.generate_headers(false, true, false);
+        assert_eq!(
+            headers.get("X-Mme-Client-Info").unwrap(),
+            old_profile.client_info.as_str()
+        );
+        let mut applied = HeaderMap::new();
+        data.apply_new_login_headers(&mut applied);
+        assert_eq!(applied.get("user-agent").unwrap(), old_profile.user_agent.as_str());
+        assert_eq!(
+            applied.get("x-xcode-version").unwrap(),
+            old_profile.xcode_version.as_str()
+        );
+        assert_eq!(
+            applied.get("x-apple-app-info").unwrap(),
+            old_profile.app_info.as_str()
+        );
     }
 
     /// Apple rejects a lowercased `X-Mme-Client-Info` with 403, so the lookup

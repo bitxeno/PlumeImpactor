@@ -178,6 +178,7 @@ impl Account {
             "X-Apple-I-Client-Bundle-Id",
             HeaderValue::from_static("com.apple.dt.Xcode"),
         );
+        valid_anisette.apply_new_login_headers(&mut headers);
         headers.append(
             "X-Apple-Identity-Token",
             HeaderValue::from_str(&identity_token).unwrap(),

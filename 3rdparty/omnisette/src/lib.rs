@@ -95,6 +95,12 @@ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
 
+/// Serial number sent as `X-Apple-I-SRL-NO` on Apple GrandSlam requests.
+///
+/// Mirrors the value used by the Xcode-style client identity the anisette
+/// providers present to Apple.
+pub const APPLE_SERIAL_NUMBER: &str = "C02000000000";
+
 /// Fallback server for pre-ADIB `adi_pb` data while the built-in default
 /// server is configured.  An explicitly configured custom server is always
 /// used as configured, whatever format the stored `adi_pb` has.
@@ -256,9 +262,9 @@ fn has_local_anisette_data(configuration: &AnisetteConfiguration) -> bool {
 }
 
 impl AnisetteHeaders {
-    /// Provider for a login: always provisions a fresh `adi_pb` with the
-    /// identity advertised by the anisette server, so the newly issued
-    /// `xcode_gs_token` matches that identity.
+    /// Provider for a login: a brand-new per-account state is provisioned
+    /// with the fixed login identity; a saved state keeps the identity it
+    /// recorded, so the newly issued `xcode_gs_token` matches it.
     pub fn get_login_anisette_headers_provider(
         configuration: AnisetteConfiguration,
     ) -> Result<AnisetteHeadersProviderRes, AnisetteError> {

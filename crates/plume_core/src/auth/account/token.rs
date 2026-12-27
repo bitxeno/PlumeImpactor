@@ -51,6 +51,7 @@ impl Account {
             "X-Apple-I-Client-Bundle-Id",
             HeaderValue::from_static("com.apple.dt.Xcode"),
         );
+        valid_anisette.apply_new_login_headers(&mut gsa_headers);
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
