@@ -46,6 +46,11 @@ impl Account {
             "X-Apple-I-SRL-NO",
             HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
+        gsa_headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
+        gsa_headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static("com.apple.dt.Xcode"),
+        );
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),

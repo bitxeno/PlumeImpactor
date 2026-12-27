@@ -141,6 +141,7 @@ impl AnisetteData {
             headers.insert("pbe".to_owned(), "false".to_owned());
             headers.insert("prkgen".to_owned(), "true".to_owned());
             headers.insert("svct".to_owned(), "iCloud".to_owned());
+            headers.insert("capp".to_owned(), "Xcode".to_owned());
         }
 
         headers
@@ -209,6 +210,24 @@ mod tests {
             headers.get("X-Mme-Client-Info").unwrap(),
             "<Pixel 7> <Android;14;UQ1A.240205.002> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
         );
+    }
+
+    #[test]
+    fn cpd_carries_client_app_name() {
+        let data = data_with_client_info(CLIENT_INFO_HEADER);
+
+        assert_eq!(
+            data.generate_headers(true, true, false).get("capp").unwrap(),
+            "Xcode"
+        );
+        assert_eq!(
+            data.to_plist(true, true, false)
+                .get("capp")
+                .unwrap()
+                .as_string(),
+            Some("Xcode")
+        );
+        assert!(data.generate_headers(false, true, false).get("capp").is_none());
     }
 
     /// Apple rejects a lowercased `X-Mme-Client-Info` with 403, so the lookup
