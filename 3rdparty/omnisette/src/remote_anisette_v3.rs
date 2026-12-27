@@ -186,17 +186,16 @@ fn keeps_recorded_identity(state: &AnisetteState, login_mode: bool) -> bool {
 /// Whether a login should use the fixed Mac OS X identity instead of adopting
 /// the anisette server's advertised one.
 ///
-/// Only a brand-new login state (no `adi_pb` and no recorded identity) opts
-/// in to provisioning the fixed identity. Existing accounts keep their
-/// recorded `adi_pb`/identity; accounts with their own state file use the
-/// matching request-header profile separately, while legacy shared/local
-/// states keep their old behavior.
+/// A login opts in to provisioning the fixed identity unless its state has an
+/// identity to keep, see [`keeps_recorded_identity`]. Accounts with their own
+/// state file use the matching request-header profile separately, while legacy
+/// shared/local states keep their old behavior.
 fn uses_login_identity_override(
     state: &AnisetteState,
     login_mode: bool,
     account_scoped: bool,
 ) -> bool {
-    login_mode && account_scoped && !state.is_provisioned() && !state.has_recorded_identity()
+    login_mode && account_scoped && !keeps_recorded_identity(state, login_mode)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1237,8 +1236,8 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             let use_login_override =
                 uses_login_identity_override(state, self.login_mode, self.account_scoped);
             // Any account with its own state uses the new request profile.
-            // Its identity stays the recorded pair; only a brand-new login
-            // picks up the current default pair.
+            // Its identity stays the recorded pair; only a login that cannot
+            // keep it picks up the current default pair.
             let profile = if use_login_override {
                 Some(RequestProfile::default())
             } else if self.owns_state {
@@ -1525,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_identity_is_only_selected_for_a_brand_new_account_login() {
+    fn fixed_identity_is_only_selected_for_a_login_without_one_to_keep() {
         let fresh = super::AnisetteState::new();
         assert!(super::uses_login_identity_override(&fresh, true, true));
         assert!(!super::uses_login_identity_override(&fresh, false, true));
@@ -1550,6 +1549,22 @@ mod tests {
         );
         existing_mac.set_adi_pb_for_test(vec![1, 2, 3]);
         assert!(!super::uses_login_identity_override(&existing_mac, true, true));
+    }
+
+    #[test]
+    fn fixed_identity_replaces_one_apple_refuses_at_login() {
+        let mut macos = super::AnisetteState::new();
+        macos.set_identity(JKCOXSON_CLIENT_INFO.into(), "ua".into());
+        macos.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(super::uses_login_identity_override(&macos, true, true));
+        assert!(!super::uses_login_identity_override(&macos, false, true));
+        assert!(!super::uses_login_identity_override(&macos, true, false));
+
+        // From before identities were recorded.
+        let mut unrecorded = super::AnisetteState::new();
+        unrecorded.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(super::uses_login_identity_override(&unrecorded, true, true));
+        assert!(!super::uses_login_identity_override(&unrecorded, false, true));
     }
 
     #[test]
