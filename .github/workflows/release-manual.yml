@@ -125,9 +125,7 @@ jobs:
 
   build-macos:
     needs: prepare
-    # Same local Apple Silicon runner as 0ba3414. GitHub-hosted macOS jobs were
-    # repeatedly left queued without a runner, which blocked the release.
-    runs-on: [self-hosted, macOS, ARM64, plumesign-macos]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -137,13 +135,19 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
+      - name: Set up macOS cross-compilation
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "10.13"
+
       - name: Sync Cargo version from tag
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           VERSION="${RELEASE_TAG#v}"
           echo "Tag: $RELEASE_TAG -> Cargo version: $VERSION"
-          sed -i '' -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          sed -i -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
           grep -A3 '\[workspace.package\]' Cargo.toml
 
       - name: Build binaries
@@ -151,10 +155,10 @@ jobs:
           cargo build -p plumesign --release --target aarch64-apple-darwin
           cargo build -p plumesign --release --target x86_64-apple-darwin
           mkdir -p dist
-          lipo -create -output dist/plumesign-macos-universal \
+          llvm-lipo -create -output dist/plumesign-macos-universal \
             target/aarch64-apple-darwin/release/plumesign \
             target/x86_64-apple-darwin/release/plumesign
-          lipo -info dist/plumesign-macos-universal
+          llvm-lipo -info dist/plumesign-macos-universal
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
