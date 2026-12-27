@@ -90,12 +90,18 @@ jobs:
           path: dist/*.exe
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Set up macOS cross-compilation
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "10.13"
 
       - name: Sync Cargo version from tag
         if: github.ref_type == 'tag'
@@ -106,7 +112,7 @@ jobs:
             echo "::error::Tag '$GITHUB_REF_NAME' is not valid semver (stripped: '$VERSION'). Use tags like v2.3.0."
             exit 1
           fi
-          sed -i '' -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          sed -i -E "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
           grep -A3 '\[workspace.package\]' Cargo.toml
 
       - name: Build binaries
@@ -114,10 +120,10 @@ jobs:
           cargo build -p plumesign --release --target aarch64-apple-darwin
           cargo build -p plumesign --release --target x86_64-apple-darwin
           mkdir -p dist
-          lipo -create -output dist/plumesign-macos-universal \
+          llvm-lipo -create -output dist/plumesign-macos-universal \
             target/aarch64-apple-darwin/release/plumesign \
             target/x86_64-apple-darwin/release/plumesign
-          lipo -info dist/plumesign-macos-universal
+          llvm-lipo -info dist/plumesign-macos-universal
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
