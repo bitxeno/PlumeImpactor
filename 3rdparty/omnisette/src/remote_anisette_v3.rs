@@ -748,7 +748,6 @@ impl AnisetteClient {
         let http_client = make_reqwest()?;
         let response = send_with_retry(|| http_client.get(&path)).await?;
         let client_info = decode_json::<AnisetteClientInfo>(response, "/v3/client_info").await?;
-        let client_info = provisioning_identity(client_info);
         Ok(AnisetteClient { client_info, url })
     }
 
@@ -1225,10 +1224,6 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         // to the legacy fallback.  A custom server is always used as
         // configured, whatever format the stored state has.
         self.ensure_client().await?;
-        let (server_client_info, server_user_agent) = {
-            let (ci, ua) = self.client.as_ref().unwrap().server_identity();
-            (ci.to_string(), ua.to_string())
-        };
 
         let (needs_provision, identity, profile) = {
             let state = self.state.as_ref().unwrap();
@@ -1260,8 +1255,15 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                 (ci.to_string(), ua.to_string())
             } else {
                 // A shared/legacy state being provisioned still adopts the
-                // identity advertised by this server.
-                (server_client_info, server_user_agent)
+                // identity advertised by this server. Only rewrite it here,
+                // when it is actually selected for provisioning; refreshing
+                // an existing state must not emit this warning.
+                let (ci, ua) = self.client.as_ref().unwrap().server_identity();
+                let identity = provisioning_identity(AnisetteClientInfo {
+                    client_info: ci.to_string(),
+                    user_agent: ua.to_string(),
+                });
+                (identity.client_info, identity.user_agent)
             };
             (needs_provision, identity, profile)
         };
@@ -1490,6 +1492,38 @@ mod tests {
             identity.user_agent,
             "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
         );
+    }
+
+    #[tokio::test]
+    async fn client_info_fetch_keeps_raw_server_identity() -> Result<(), AnisetteError> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let body = format!(
+            r#"{{"client_info":"{JKCOXSON_CLIENT_INFO}","user_agent":"akd/1.0 CFNetwork/808.1.4"}}"#
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client info request");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write client info response");
+        });
+
+        let client = super::AnisetteClient::new(format!("http://{address}")).await?;
+        assert_eq!(
+            client.server_identity(),
+            (JKCOXSON_CLIENT_INFO, "akd/1.0 CFNetwork/808.1.4")
+        );
+        handle.join().expect("mock server stopped cleanly");
+        Ok(())
     }
 
     /// A state provisioned through the server before the swap recorded the
