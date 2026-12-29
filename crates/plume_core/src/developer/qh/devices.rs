@@ -85,6 +85,11 @@ impl DeveloperSession {
     /// missing. A tvOS device that Apple recorded under another device class
     /// is an error: Apple leaves it out of tvOS provisioning profiles, so the
     /// device would reject the signed app at install time.
+    ///
+    /// Apple may accept addDevice for Vision Pro / RealityDevice and still omit
+    /// that UDID from listDevices. A later ensure then retries addDevice and
+    /// gets result code 35 ("already exists"). Treat that as success so refresh
+    /// can continue.
     pub async fn qh_ensure_device(
         &self,
         team_id: &String,
@@ -94,11 +99,37 @@ impl DeveloperSession {
     ) -> Result<Device, Error> {
         let device = match self.qh_get_device(team_id, device_udid).await? {
             Some(device) => device,
-            None => {
-                self.qh_add_device(team_id, device_name, device_udid, device_type)
-                    .await?
-                    .device
-            }
+            None => match self
+                .qh_add_device(team_id, device_name, device_udid, device_type)
+                .await
+            {
+                Ok(response) => response.device,
+                Err(Error::DeveloperApi {
+                    result_code: 35, ..
+                }) => {
+                    log::warn!(
+                        "Device {} ({}) already exists on the team but was missing from listDevices; continuing",
+                        device_name,
+                        device_udid
+                    );
+                    Device {
+                        device_id: String::new(),
+                        name: device_name.clone(),
+                        device_number: device_udid.clone(),
+                        device_platform: "ios".to_string(),
+                        status: "c".to_string(),
+                        device_class: match device_type {
+                            Some(DeviceType::Tvos) => "tvOS".to_string(),
+                            Some(DeviceType::Visionos) => "RealityDevice".to_string(),
+                            Some(DeviceType::Watchos) => "watchOS".to_string(),
+                            Some(DeviceType::Ios) => "iPhone".to_string(),
+                            Some(DeviceType::Any) | None => "iOS".to_string(),
+                        },
+                        expiration_date: None,
+                    }
+                }
+                Err(err) => return Err(err),
+            },
         };
         check_device_class(&device, device_type)?;
         Ok(device)
