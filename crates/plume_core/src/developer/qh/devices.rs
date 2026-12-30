@@ -81,58 +81,64 @@ impl DeveloperSession {
         Ok(device)
     }
 
-    /// Returns the team's registration of the device, registering it when
+    /// Ensures the device is registered on the team, registering it when
     /// missing. A tvOS device that Apple recorded under another device class
     /// is an error: Apple leaves it out of tvOS provisioning profiles, so the
     /// device would reject the signed app at install time.
     ///
     /// Apple may accept addDevice for Vision Pro / RealityDevice and still omit
     /// that UDID from listDevices. A later ensure then retries addDevice and
-    /// gets result code 35 ("already exists"). Treat that as success so refresh
-    /// can continue.
+    /// gets result code 35 ("already exists"). Apple returns no device info in
+    /// that case, so treat it as success and skip the device class check.
     pub async fn qh_ensure_device(
         &self,
         team_id: &String,
         device_name: &String,
         device_udid: &String,
         device_type: Option<DeviceType>,
-    ) -> Result<Device, Error> {
+    ) -> Result<(), Error> {
         let device = match self.qh_get_device(team_id, device_udid).await? {
-            Some(device) => device,
-            None => match self
-                .qh_add_device(team_id, device_name, device_udid, device_type)
-                .await
-            {
-                Ok(response) => response.device,
-                Err(Error::DeveloperApi {
-                    result_code: 35, ..
-                }) => {
-                    log::warn!(
-                        "Device {} ({}) already exists on the team but was missing from listDevices; continuing",
-                        device_name,
-                        device_udid
-                    );
-                    Device {
-                        device_id: String::new(),
-                        name: device_name.clone(),
-                        device_number: device_udid.clone(),
-                        device_platform: "ios".to_string(),
-                        status: "c".to_string(),
-                        device_class: match device_type {
-                            Some(DeviceType::Tvos) => "tvOS".to_string(),
-                            Some(DeviceType::Visionos) => "RealityDevice".to_string(),
-                            Some(DeviceType::Watchos) => "watchOS".to_string(),
-                            Some(DeviceType::Ios) => "iPhone".to_string(),
-                            Some(DeviceType::Any) | None => "iOS".to_string(),
-                        },
-                        expiration_date: None,
-                    }
-                }
-                Err(err) => return Err(err),
-            },
+            Some(device) => Some(device),
+            None => device_from_add_result(
+                device_name,
+                device_udid,
+                self.qh_add_device(team_id, device_name, device_udid, device_type)
+                    .await
+                    .map(|response| response.device),
+            )?,
         };
-        check_device_class(&device, device_type)?;
-        Ok(device)
+        if let Some(device) = device {
+            check_device_class(&device, device_type)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolves the device returned by addDevice. `Ok(None)` means Apple answered
+/// with result code 35: the device is already registered on the team but no
+/// device info was returned, so there is no device class to check.
+fn device_from_add_result(
+    device_name: &String,
+    device_udid: &String,
+    result: Result<Device, Error>,
+) -> Result<Option<Device>, Error> {
+    match result {
+        Ok(device) => Ok(Some(device)),
+        Err(Error::DeveloperApi {
+            result_code,
+            message,
+            ..
+        }) if result_code == 35 => {
+            log::warn!(
+                "Device {} ({}) is already registered on the team (result code {}, message: {})",
+                device_name,
+                device_udid,
+                result_code,
+                message
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -252,5 +258,47 @@ mod tests {
         assert!(check_device_class(&device("ipod"), Some(DeviceType::Ios)).is_ok());
         assert!(check_device_class(&device("ipod"), Some(DeviceType::Any)).is_ok());
         assert!(check_device_class(&device("ipod"), None).is_ok());
+    }
+
+    fn developer_api_error(result_code: i64) -> Error {
+        Error::DeveloperApi {
+            url: "https://developerservices2.apple.com/services/QH65B2/ios/addDevice.action"
+                .to_string(),
+            result_code,
+            http_code: Some(200),
+            message: "error".to_string(),
+        }
+    }
+
+    #[test]
+    fn add_device_success_returns_device_for_class_check() {
+        let name = "Living Room".to_string();
+        let udid = "00008120-000123456789ABCD".to_string();
+        let resolved = device_from_add_result(&name, &udid, Ok(device("tvOS"))).unwrap();
+        let resolved = resolved.expect("successful addDevice should return its device");
+        assert!(check_device_class(&resolved, Some(DeviceType::Tvos)).is_ok());
+    }
+
+    #[test]
+    fn already_registered_error_without_device_info_skips_class_check() {
+        let name = "Vision Pro".to_string();
+        let udid = "00008120-000123456789ABCD".to_string();
+        let resolved =
+            device_from_add_result(&name, &udid, Err(developer_api_error(35))).unwrap();
+        assert!(
+            resolved.is_none(),
+            "error 35 carries no device info, so no device class is checked"
+        );
+    }
+
+    #[test]
+    fn other_add_device_errors_are_returned() {
+        let name = "Bedroom".to_string();
+        let udid = "00008120-000123456789ABCD".to_string();
+        let err = device_from_add_result(&name, &udid, Err(developer_api_error(8))).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::DeveloperApi { result_code: 8, .. }
+        ));
     }
 }
