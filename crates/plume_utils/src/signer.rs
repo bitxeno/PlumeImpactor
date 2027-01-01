@@ -75,6 +75,11 @@ impl Signer {
             bundle.set_info_plist_key("CADisableMinimumFrameDurationOnPhone", true)?;
         }
 
+        // `UISupportedDevices` pins the app to the devices listed at build time,
+        // which blocks installing it on other hardware. Drop it so the signed
+        // app can install on any device its platform allows.
+        bundle.remove_info_plist_key("UISupportedDevices")?;
+
         if self.options.mode != SignerMode::Adhoc && self.options.custom_identifier.is_none() {
             if let (Some(identifier), Some(team_id)) = (identifier.as_ref(), team_id.as_ref()) {
                 let clean_id = self.fix_bundle_identifier(identifier);
