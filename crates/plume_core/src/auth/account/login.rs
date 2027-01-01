@@ -10,9 +10,9 @@ use crate::Error;
 use crate::auth::account::{check_error, parse_response};
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
-    APPLE_SERIAL_NUMBER, Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT,
-    InitRequest, InitRequestBody, LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction,
-    TwoFactorMethod, TwoFactorRequest,
+    APPLE_CLIENT_APP_NAME, APPLE_CLIENT_BUNDLE_ID, APPLE_SERIAL_NUMBER, Account, ChallengeRequest,
+    ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody, LoginState, RequestHeader,
+    TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod, TwoFactorRequest,
 };
 
 /// Password hashing protocols advertised to GrandSlam in `ps`.  The server
@@ -25,11 +25,9 @@ const S2K: &str = "s2k";
 const S2K_FO: &str = "s2k_fo";
 
 /// Client identity sent with the GrandSlam password exchange (`init` and
-/// `complete`). Apple rejects a password exchange that names no client with
-/// -20970 before checking the account's password.
-const LOGIN_CLIENT_BUNDLE_ID: &str = "com.apple.dt.Xcode";
-const LOGIN_CLIENT_APP_NAME: &str = "Xcode";
-
+/// `complete`); see [`APPLE_CLIENT_APP_NAME`] and [`APPLE_CLIENT_BUNDLE_ID`].
+/// Apple rejects an exchange that names no client with -20970 before checking
+/// the account's password.
 fn login_exchange_headers(client_info: &str, profile: Option<&RequestProfile>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
@@ -44,11 +42,11 @@ fn login_exchange_headers(client_info: &str, profile: Option<&RequestProfile>) -
     );
     headers.insert(
         "X-Apple-I-Client-Bundle-Id",
-        HeaderValue::from_static(LOGIN_CLIENT_BUNDLE_ID),
+        HeaderValue::from_static(APPLE_CLIENT_BUNDLE_ID),
     );
     headers.insert(
         "X-Apple-Client-App-Name",
-        HeaderValue::from_static(LOGIN_CLIENT_APP_NAME),
+        HeaderValue::from_static(APPLE_CLIENT_APP_NAME),
     );
     headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static(APPLE_SERIAL_NUMBER));
     if let Some(profile) = profile {
@@ -409,7 +407,7 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "com.apple.dt.Xcode"
+            APPLE_CLIENT_BUNDLE_ID
         );
         assert_eq!(
             headers
@@ -417,7 +415,7 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Xcode"
+            APPLE_CLIENT_APP_NAME
         );
     }
 
@@ -432,7 +430,7 @@ mod tests {
             "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
         );
         assert_eq!(headers.get("x-mme-client-info").unwrap(), "client-info");
-        assert_eq!(headers.get("x-apple-i-srl-no").unwrap(), "C02000000000");
+        assert_eq!(headers.get("x-apple-i-srl-no").unwrap(), "C02000010000");
     }
 
     #[test]

@@ -17,6 +17,11 @@ const GSA_ENDPOINT: &str = "https://gsa.apple.com/grandslam/GsService2";
 /// Mac serial number; the value matches the one used by the anisette provider
 /// identity that provisions the account's `adi_pb`.
 pub(crate) const APPLE_SERIAL_NUMBER: &str = omnisette::APPLE_SERIAL_NUMBER;
+/// Client name sent as `X-Apple-Client-App-Name` on Apple requests.
+pub(crate) const APPLE_CLIENT_APP_NAME: &str = omnisette::APPLE_CLIENT_APP_NAME;
+/// Bundle identifier sent as `X-Apple-I-Client-Bundle-Id`, paired with
+/// [`APPLE_CLIENT_APP_NAME`].
+pub(crate) const APPLE_CLIENT_BUNDLE_ID: &str = omnisette::APPLE_CLIENT_BUNDLE_ID;
 
 #[derive(Debug, Clone)]
 pub struct Account {

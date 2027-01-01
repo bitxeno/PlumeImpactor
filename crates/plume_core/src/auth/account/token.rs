@@ -11,8 +11,8 @@ use sha2::Sha256;
 
 use crate::auth::account::{check_error, parse_response};
 use crate::auth::{
-    APPLE_SERIAL_NUMBER, Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT,
-    RequestHeader,
+    APPLE_CLIENT_APP_NAME, APPLE_CLIENT_BUNDLE_ID, APPLE_SERIAL_NUMBER, Account, AppToken,
+    AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT, RequestHeader,
 };
 
 impl Account {
@@ -46,10 +46,13 @@ impl Account {
             "X-Apple-I-SRL-NO",
             HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
-        gsa_headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
+        gsa_headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(APPLE_CLIENT_APP_NAME),
+        );
         gsa_headers.insert(
             "X-Apple-I-Client-Bundle-Id",
-            HeaderValue::from_static("com.apple.dt.Xcode"),
+            HeaderValue::from_static(APPLE_CLIENT_BUNDLE_ID),
         );
         valid_anisette.apply_new_login_headers(&mut gsa_headers);
 

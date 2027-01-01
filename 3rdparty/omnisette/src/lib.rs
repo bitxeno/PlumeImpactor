@@ -98,8 +98,20 @@ pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
 /// Serial number sent as `X-Apple-I-SRL-NO` on Apple GrandSlam requests.
 ///
 /// Mirrors the value used by the Xcode-style client identity the anisette
-/// providers present to Apple.
-pub const APPLE_SERIAL_NUMBER: &str = "C02000000000";
+/// providers present to Apple.  It must not be all zeros: Apple answers such a
+/// request with -20970 before it looks at the account's credentials.
+pub const APPLE_SERIAL_NUMBER: &str = "C02000010000";
+
+/// Client name sent as `X-Apple-Client-App-Name` on Apple GrandSlam requests.
+///
+/// Apple rejects a request that names no client with -20970.  The identity is
+/// this project's own rather than Xcode's, so requests are attributable to the
+/// tool that made them.
+pub const APPLE_CLIENT_APP_NAME: &str = "plumesign";
+
+/// Bundle identifier sent as `X-Apple-I-Client-Bundle-Id` on Apple GrandSlam
+/// requests, paired with [`APPLE_CLIENT_APP_NAME`].
+pub const APPLE_CLIENT_BUNDLE_ID: &str = "dev.khcrysalis.plumesign";
 
 /// Fallback server for pre-ADIB `adi_pb` data while the built-in default
 /// server is configured.  An explicitly configured custom server is always

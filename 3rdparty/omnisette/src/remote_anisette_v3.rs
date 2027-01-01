@@ -19,7 +19,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
 use crate::{
-    anisette_headers_provider::AnisetteHeadersProvider, AnisetteError, APPLE_SERIAL_NUMBER,
+    anisette_headers_provider::AnisetteHeadersProvider, AnisetteError, APPLE_CLIENT_APP_NAME,
+    APPLE_CLIENT_BUNDLE_ID, APPLE_SERIAL_NUMBER,
 };
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, AnisetteError> {
@@ -781,8 +782,8 @@ impl AnisetteClient {
         if let Some(profile) = profile {
             builder
                 .header("Accept", "text/x-xml-plist")
-                .header("X-Apple-Client-App-Name", "Xcode")
-                .header("X-Apple-I-Client-Bundle-Id", "com.apple.dt.Xcode")
+                .header("X-Apple-Client-App-Name", APPLE_CLIENT_APP_NAME)
+                .header("X-Apple-I-Client-Bundle-Id", APPLE_CLIENT_BUNDLE_ID)
                 .header("X-Xcode-Version", profile.xcode_version.as_str())
                 .header("X-Apple-App-Info", profile.app_info.as_str())
                 .header("X-Apple-I-SRL-NO", APPLE_SERIAL_NUMBER)
@@ -1714,10 +1715,13 @@ mod tests {
             .build()
             .unwrap();
         let headers = request.headers();
-        assert_eq!(headers.get("x-apple-client-app-name").unwrap(), "Xcode");
+        assert_eq!(
+            headers.get("x-apple-client-app-name").unwrap(),
+            crate::APPLE_CLIENT_APP_NAME
+        );
         assert_eq!(
             headers.get("x-apple-i-client-bundle-id").unwrap(),
-            "com.apple.dt.Xcode"
+            crate::APPLE_CLIENT_BUNDLE_ID
         );
         assert_eq!(
             headers.get("x-apple-i-srl-no").unwrap(),

@@ -5,8 +5,8 @@ use base64::{Engine, engine::general_purpose};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::auth::{
-    APPLE_SERIAL_NUMBER, Account, AuthenticationExtras, LoginState, PhoneNumber, VerifyBody,
-    VerifyCode,
+    APPLE_CLIENT_APP_NAME, APPLE_CLIENT_BUNDLE_ID, APPLE_SERIAL_NUMBER, Account,
+    AuthenticationExtras, LoginState, PhoneNumber, VerifyBody, VerifyCode,
 };
 
 impl Account {
@@ -173,10 +173,13 @@ impl Account {
             "X-Apple-I-SRL-NO",
             HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
-        headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
+        headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(APPLE_CLIENT_APP_NAME),
+        );
         headers.insert(
             "X-Apple-I-Client-Bundle-Id",
-            HeaderValue::from_static("com.apple.dt.Xcode"),
+            HeaderValue::from_static(APPLE_CLIENT_BUNDLE_ID),
         );
         valid_anisette.apply_new_login_headers(&mut headers);
         headers.append(

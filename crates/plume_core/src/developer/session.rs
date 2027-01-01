@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::Error;
 
 use crate::auth::anisette_data::{AnisetteData, normalize_client_info};
-use crate::auth::{APPLE_SERIAL_NUMBER, Account};
+use crate::auth::{APPLE_CLIENT_APP_NAME, APPLE_CLIENT_BUNDLE_ID, APPLE_SERIAL_NUMBER, Account};
 use crate::developer::client_identity::{self, AccountIdentity};
 use crate::developer::qh::QHResponseMeta;
 use crate::developer::v1::V1ErrorResponse;
@@ -301,10 +301,13 @@ impl DeveloperSession {
             "X-Apple-I-SRL-NO",
             HeaderValue::from_static(APPLE_SERIAL_NUMBER),
         );
-        headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
+        headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(APPLE_CLIENT_APP_NAME),
+        );
         headers.insert(
             "X-Apple-I-Client-Bundle-Id",
-            HeaderValue::from_static("com.apple.dt.Xcode"),
+            HeaderValue::from_static(APPLE_CLIENT_BUNDLE_ID),
         );
     }
 
