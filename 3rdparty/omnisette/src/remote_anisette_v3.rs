@@ -1,6 +1,12 @@
 // Implementing the SideStore Anisette v3 protocol
 
-use std::{collections::HashMap, fs, io::Cursor, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::adi_proxy::{AKD_USER_AGENT, LOOKUP_CLIENT_INFO};
 use async_trait::async_trait;
@@ -187,17 +193,16 @@ fn keeps_recorded_identity(state: &AnisetteState, login_mode: bool) -> bool {
 /// Whether a login should use the fixed Mac OS X identity instead of adopting
 /// the anisette server's advertised one.
 ///
-/// Only a brand-new login state (no `adi_pb` and no recorded identity) opts
-/// in to provisioning the fixed identity. Existing accounts keep their
-/// recorded `adi_pb`/identity; accounts with their own state file use the
-/// matching request-header profile separately, while legacy shared/local
-/// states keep their old behavior.
+/// A login opts in to provisioning the fixed identity unless its state has an
+/// identity to keep, see [`keeps_recorded_identity`]. Accounts with their own
+/// state file use the matching request-header profile separately, while legacy
+/// shared/local states keep their old behavior.
 fn uses_login_identity_override(
     state: &AnisetteState,
     login_mode: bool,
     account_scoped: bool,
 ) -> bool {
-    login_mode && account_scoped && !state.is_provisioned() && !state.has_recorded_identity()
+    login_mode && account_scoped && !keeps_recorded_identity(state, login_mode)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1077,6 +1082,10 @@ impl AnisetteClient {
     }
 }
 
+/// State of a login while the account may still have a token, which only works
+/// with the state it was issued to. See [`keep_login_state`].
+pub const LOGIN_STATE_FILE: &str = "login.plist";
+
 pub struct RemoteAnisetteProviderV3 {
     client_url: String,
     client: Option<AnisetteClient>,
@@ -1163,10 +1172,19 @@ impl RemoteAnisetteProviderV3 {
     /// Order: the account's own `state.plist`; the legacy shared `state.plist`
     /// (older versions kept a single global state); the legacy local layout
     /// (`identifier` + `adi.pb`).  Legacy files are read only and never
-    /// rewritten, so downgrading keeps working.
+    /// rewritten, so downgrading keeps working.  A login first looks for the
+    /// state of an earlier login that did not get as far as the account.
     fn load_state(&mut self) -> Result<(), AnisetteError> {
         self.owns_state = false;
         let own = self.configuration_path.join("state.plist");
+        if self.login_mode && self.account_scoped {
+            let login = self.configuration_path.join(LOGIN_STATE_FILE);
+            if let Ok(state) = plist::from_file::<_, AnisetteState>(&login) {
+                self.state = Some(state);
+                self.owns_state = true;
+                return Ok(());
+            }
+        }
         if let Ok(state) = plist::from_file::<_, AnisetteState>(&own) {
             self.state = Some(state);
             self.owns_state = true;
@@ -1233,8 +1251,8 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             let use_login_override =
                 uses_login_identity_override(state, self.login_mode, self.account_scoped);
             // Any account with its own state uses the new request profile.
-            // Its identity stays the recorded pair; only a brand-new login
-            // picks up the current default pair.
+            // Its identity stays the recorded pair; only a login that cannot
+            // keep it picks up the current default pair.
             let profile = if use_login_override {
                 Some(RequestProfile::default())
             } else if self.owns_state {
@@ -1356,10 +1374,26 @@ impl RemoteAnisetteProviderV3 {
                 // missing email metadata when an old state is reused.
                 state.email = Some(email.clone());
             }
-            plist::to_file_xml(self.configuration_path.join("state.plist"), state)?;
+            let own = self.configuration_path.join("state.plist");
+            let login = self.configuration_path.join(LOGIN_STATE_FILE);
+            let has_legacy_state = self.legacy_root.as_ref().is_some_and(|root| {
+                root.join("state.plist").exists() || root.join("adi.pb").exists()
+            });
+            let separate =
+                self.login_mode && (own.exists() || login.exists() || has_legacy_state);
+            plist::to_file_xml(if separate { login } else { own }, state)?;
             self.owns_state = true;
         }
         Ok(())
+    }
+}
+
+/// Replace the state in `state_dir` with that of the login whose token was
+/// just saved.
+pub fn keep_login_state(state_dir: &Path) -> std::io::Result<()> {
+    match fs::rename(state_dir.join(LOGIN_STATE_FILE), state_dir.join("state.plist")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -1382,6 +1416,10 @@ pub fn reset_state_file_for_account(path: &PathBuf, email: &str) -> Result<(), A
 fn reset_state_file_with_email(path: &PathBuf, email: Option<&str>) -> Result<(), AnisetteError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        match fs::remove_file(parent.join(LOGIN_STATE_FILE)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
     }
     let mut state = AnisetteState::new();
     if let Some(email) = email {
@@ -1560,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_identity_is_only_selected_for_a_brand_new_account_login() {
+    fn fixed_identity_is_only_selected_for_a_login_without_one_to_keep() {
         let fresh = super::AnisetteState::new();
         assert!(super::uses_login_identity_override(&fresh, true, true));
         assert!(!super::uses_login_identity_override(&fresh, false, true));
@@ -1585,6 +1623,22 @@ mod tests {
         );
         existing_mac.set_adi_pb_for_test(vec![1, 2, 3]);
         assert!(!super::uses_login_identity_override(&existing_mac, true, true));
+    }
+
+    #[test]
+    fn fixed_identity_replaces_one_apple_refuses_at_login() {
+        let mut macos = super::AnisetteState::new();
+        macos.set_identity(JKCOXSON_CLIENT_INFO.into(), "ua".into());
+        macos.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(super::uses_login_identity_override(&macos, true, true));
+        assert!(!super::uses_login_identity_override(&macos, false, true));
+        assert!(!super::uses_login_identity_override(&macos, true, false));
+
+        // From before identities were recorded.
+        let mut unrecorded = super::AnisetteState::new();
+        unrecorded.set_adi_pb_for_test(vec![1, 2, 3]);
+        assert!(super::uses_login_identity_override(&unrecorded, true, true));
+        assert!(!super::uses_login_identity_override(&unrecorded, false, true));
     }
 
     #[test]

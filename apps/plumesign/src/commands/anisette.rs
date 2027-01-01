@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -157,6 +157,15 @@ async fn reset(args: ResetArgs) -> Result<()> {
     Ok(())
 }
 
+/// The state in an account's directory. If no login succeeded yet, there may
+/// only be the one of a login.
+fn state_file(directory: &Path) -> Option<PathBuf> {
+    ["state.plist", plume_core::LOGIN_STATE_FILE]
+        .into_iter()
+        .map(|name| directory.join(name))
+        .find(|path| path.is_file())
+}
+
 /// Resolve the `-u` value to the directory name of the anisette state to
 /// delete.
 ///
@@ -180,7 +189,7 @@ fn removal_key(data_root: &Path, username: &str, accounts: &AccountStore) -> Res
     // Apply the same hash login used, regardless of whether the identifier
     // looks like an email.  This keeps remove and reset on one directory.
     let hashed = plume_core::account_dir_name(key);
-    if anisette_root.join(&hashed).join("state.plist").is_file() {
+    if state_file(&anisette_root.join(&hashed)).is_some() {
         return Ok(hashed);
     }
 
@@ -193,7 +202,7 @@ fn removal_key(data_root: &Path, username: &str, accounts: &AccountStore) -> Res
         .find(|account| account.email().trim().eq_ignore_ascii_case(key))
     {
         let hashed = plume_core::account_dir_name(account.email());
-        if anisette_root.join(&hashed).join("state.plist").is_file() {
+        if state_file(&anisette_root.join(&hashed)).is_some() {
             return Ok(hashed);
         }
     }
@@ -201,7 +210,7 @@ fn removal_key(data_root: &Path, username: &str, accounts: &AccountStore) -> Res
     // `anisette list` prints the hashed directory name for orphaned state
     // whose email is unrecoverable; such a value is already a directory name.
     // Verify it exists so a typo fails instead of silently removing nothing.
-    if anisette_root.join(key).join("state.plist").is_file() {
+    if state_file(&anisette_root.join(key)).is_some() {
         return Ok(key.to_string());
     }
 
@@ -257,10 +266,9 @@ fn anisette_accounts(
             continue;
         }
         let directory_name = directory.file_name().to_string_lossy().into_owned();
-        let state_path = directory.path().join("state.plist");
-        if !state_path.is_file() {
+        let Some(state_path) = state_file(&directory.path()) else {
             continue;
-        }
+        };
 
         let state: plist::Value = plist::from_file(&state_path)
             .with_context(|| format!("failed to read {}", state_path.display()))?;
