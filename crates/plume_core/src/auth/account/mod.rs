@@ -52,17 +52,28 @@ pub async fn parse_response(
     }
 }
 
+/// GrandSlam's error code for a request whose client identity Apple refuses.
+const CLIENT_REJECTED: i64 = -20970;
+
+/// Appended to the [`CLIENT_REJECTED`] message.  That error is returned before
+/// the account's password is looked at, so nothing can be fixed locally.
+const CLIENT_REJECTED_HINT: &str =
+    "The cause is most likely on Apple's side; too many attempts can lock the account. \
+     Try again later.";
+
 pub fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
     let res = match res.get("Status") {
         Some(plist::Value::Dictionary(d)) => d,
         _ => &res,
     };
 
-    if res.get("ec").unwrap().as_signed_integer().unwrap() != 0 {
-        return Err(Error::AuthSrpWithMessage(
-            res.get("ec").unwrap().as_signed_integer().unwrap().into(),
-            res.get("em").unwrap().as_string().unwrap().to_owned(),
-        ));
+    let code = res.get("ec").unwrap().as_signed_integer().unwrap();
+    if code != 0 {
+        let mut message = res.get("em").unwrap().as_string().unwrap().to_owned();
+        if code == CLIENT_REJECTED {
+            message = format!("{message} - {CLIENT_REJECTED_HINT}");
+        }
+        return Err(Error::AuthSrpWithMessage(code, message));
     }
 
     Ok(())
@@ -86,4 +97,49 @@ pub fn create_session_key(usr: &ClientVerifier<Sha256>, name: &str) -> Vec<u8> {
         .finalize()
         .into_bytes()
         .to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error_response(code: i64, message: &str) -> plist::Dictionary {
+        let mut status = plist::Dictionary::new();
+        status.insert("ec".to_string(), plist::Value::Integer(code.into()));
+        status.insert("em".to_string(), plist::Value::String(message.to_string()));
+
+        let mut res = plist::Dictionary::new();
+        res.insert("Status".to_string(), plist::Value::Dictionary(status));
+        res
+    }
+
+    fn code_and_message(err: Error) -> (i64, String) {
+        match err {
+            Error::AuthSrpWithMessage(code, message) => (code, message),
+            other => panic!("expected an AuthSrpWithMessage, got {other}"),
+        }
+    }
+
+    #[test]
+    fn client_rejected_error_explains_the_cause() {
+        let err = check_error(&error_response(
+            CLIENT_REJECTED,
+            "Your request could not be completed because of a problem with the request.",
+        ))
+        .unwrap_err();
+        let (code, message) = code_and_message(err);
+
+        assert_eq!(code, CLIENT_REJECTED);
+        assert!(message.starts_with("Your request could not be completed"));
+        assert!(message.ends_with(CLIENT_REJECTED_HINT));
+    }
+
+    #[test]
+    fn other_authentication_errors_keep_their_message() {
+        let err = check_error(&error_response(-20101, "Incorrect credentials.")).unwrap_err();
+        let (code, message) = code_and_message(err);
+
+        assert_eq!(code, -20101);
+        assert_eq!(message, "Incorrect credentials.");
+    }
 }
